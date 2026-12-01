@@ -2299,7 +2299,7 @@ def instaloader_profile_query_variables(user_id) -> Dict[str, Any]:
 
 
 # Moves the session check and the own profile read off the query graphql/query refuses (instaloader PR #2795).
-# Skipped once Instaloader stops naming that query
+# An Instaloader that no longer names that query keeps its own check, run on a freshly read start page
 def _apply_instaloader_login_check_patch() -> None:
     try:
         from instaloader.instaloadercontext import InstaloaderContext
@@ -2335,8 +2335,17 @@ def _apply_instaloader_login_check_patch() -> None:
         return cls.from_id(context, int(context.user_id))
 
     original_test_login = getattr(InstaloaderContext, "test_login", None)
-    if original_test_login is not None and _instaloader_source_names(original_test_login, refused_query):
-        InstaloaderContext.test_login = _patched_test_login  # type: ignore[method-assign]
+    if original_test_login is not None and not getattr(original_test_login, "_reads_start_page", False):
+        # Runs Instaloader's own check without the tokens it kept, which say nothing about the session now
+        def _fresh_test_login(self):  # type: ignore[no-untyped-def]
+            cache = getattr(self, "_web_api_tokens_cache", None)
+            if isinstance(cache, dict):
+                cache.pop(self._session.cookies.get_dict().get("sessionid", ""), None)
+            return original_test_login(self)
+
+        check = _patched_test_login if _instaloader_source_names(original_test_login, refused_query) else _fresh_test_login
+        check._reads_start_page = True  # type: ignore[attr-defined]
+        InstaloaderContext.test_login = check  # type: ignore[method-assign]
     original_own_profile = getattr(Profile, "own_profile", None)
     if original_own_profile is not None and _instaloader_source_names(original_own_profile, refused_query):
         Profile.own_profile = classmethod(_patched_own_profile)  # type: ignore[assignment]
