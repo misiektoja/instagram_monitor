@@ -436,8 +436,9 @@ def test_unknown_fields_do_not_load_lazily(im_module, monkeypatch):
     profile = im_module.profile_from_username_resilient(bot, "target")
     bot.context.get_json = Mock(side_effect=AssertionError("lazy metadata request"))
     profile._obtain_metadata()
-    assert profile.is_business_account is None
-    assert profile.external_url is None
+    # Fields the snapshot lacks and Instaloader reads without a sign-in
+    assert profile.igtvcount is None
+    assert profile.blocked_by_viewer is None
     bot.context.get_json.assert_not_called()
 
 

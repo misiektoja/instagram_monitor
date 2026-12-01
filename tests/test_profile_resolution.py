@@ -48,7 +48,7 @@ def _context(im_module, logged_in=True, search_users=(), graphql=None, username=
             return {"users": list(search_users)}
         raise AssertionError(f"unexpected request to {path}")
 
-    def doc_id_graphql_query(doc_id, variables, referer=None):
+    def doc_id_graphql_query(doc_id, variables, referer=None, web_api=False):
         calls.append((f"graphql/{doc_id}", dict(variables)))
         return graphql_user
 

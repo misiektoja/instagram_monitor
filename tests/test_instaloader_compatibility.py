@@ -147,6 +147,16 @@ class TestTheLoginCheckAvoidsTheRefusedEndpoint:
         assert bot.test_login() == "session.account"
         assert pages == ["", ""]
 
+    # Instaloader 4.16.1 has its own check on the working query, which keeps the tokens of the first start page
+    def test_a_check_instaloader_already_fixed_reads_the_start_page_again(self, im_module, monkeypatch):
+        bot, _, pages = _signed_in_client(im_module, monkeypatch)
+        monkeypatch.setattr(InstaloaderContext, "test_login", lambda self: "session.account" if "fb_dtsg" in self._web_api_tokens() else None)
+        im_module._apply_instaloader_login_check_patch()
+
+        assert bot.test_login() == "session.account"
+        assert bot.test_login() == "session.account"
+        assert pages == ["", ""]
+
     # No account id cookie means no sign-in
     def test_cookies_without_an_account_id_send_no_request(self, im_module, monkeypatch):
         bot, queries, pages = _signed_in_client(im_module, monkeypatch, user_id="")
