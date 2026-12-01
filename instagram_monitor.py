@@ -456,6 +456,10 @@ VERIFY_SSL = True
 # Whether webhook requests should use the proxy
 PROXY_WEBHOOKS = False
 
+# Whether profile pictures, posts, reels and stories are downloaded through the proxy
+# Set to False for a proxy that refuses Instagram's image server, which then sees this machine's IP address
+PROXY_MEDIA = True
+
 # Optional desktop browser user agent
 #
 # When importing Firefox cookies this should match the Firefox user agent
@@ -876,6 +880,7 @@ PROXY_URL = ""
 PROXY_CERT_PATH = ""
 VERIFY_SSL = True
 PROXY_WEBHOOKS = False
+PROXY_MEDIA = True
 CONTAINER_FIREFOX_HOSTS = {
     "macos": ("macOS", '"${HOME}/Library/Application Support/Firefox/Profiles:/home/instagram/.mozilla/firefox:ro"'),
     "linux": ("Linux with a standard Firefox package", '"$HOME/.mozilla/firefox:/home/instagram/.mozilla/firefox:ro"'),
@@ -3723,7 +3728,7 @@ def create_web_dashboard_app():
         global INSTA_CHECK_INTERVAL, RANDOM_SLEEP_DIFF_LOW, RANDOM_SLEEP_DIFF_HIGH
         global STATUS_NOTIFICATION, FOLLOWERS_NOTIFICATION, ERROR_NOTIFICATION, WEBHOOK_ENABLED, WEBHOOK_URL, WEBHOOK_PROVIDER
         global NTFY_ACCESS_TOKEN
-        global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_REFRESH_VERSION
+        global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_MEDIA, PROXY_REFRESH_VERSION
         global FOLLOWERS_CHURN_DETECTION, DEBUG_MODE, SESSION_USERNAME, VERBOSE_MODE
         global SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_SSL, SENDER_EMAIL, RECEIVER_EMAIL
         global SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS
@@ -3742,7 +3747,7 @@ def create_web_dashboard_app():
 
         boolean_keys = {
             'email_notifications', 'follower_notifications', 'error_notifications', 'webhook_enabled', 'webhook_status', 'webhook_followers', 'webhook_errors',
-            'proxy_enabled', 'proxy_webhooks', 'followers_churn', 'verbose_mode', 'debug_mode', 'be_human', 'skip_followers', 'skip_followings',
+            'proxy_enabled', 'proxy_webhooks', 'proxy_media', 'followers_churn', 'verbose_mode', 'debug_mode', 'be_human', 'skip_followers', 'skip_followings',
             'skip_follow_changes', 'skip_stories', 'skip_posts', 'get_more_post_details', 'fetch_reels', 'detect_collab_posts', 'profile_pic_changes', 'skip_session_login',
             'logging_enabled', 'check_posts_in_hours_range', 'hours_verbose', 'dashboard_show_check_seconds', 'time_format_12h', 'smtp_ssl'
         }
@@ -3908,6 +3913,7 @@ def create_web_dashboard_app():
         PROXY_URL = str(update_setting('proxy_url', PROXY_URL, str))
         PROXY_CERT_PATH = str(update_setting('proxy_cert', PROXY_CERT_PATH, str))
         PROXY_WEBHOOKS = bool(update_setting('proxy_webhooks', PROXY_WEBHOOKS, bool))
+        PROXY_MEDIA = bool(update_setting('proxy_media', PROXY_MEDIA, bool))
         requested_proxy_enabled = bool(update_setting('proxy_enabled', PROXY_ENABLED, bool))
         if requested_proxy_enabled and not (PROXY_URL and validate_proxy_url(PROXY_URL)):
             print_recovery_error("Proxy support stays off because PROXY_URL is missing or invalid", context="proxy")
@@ -4008,7 +4014,7 @@ def create_web_dashboard_app():
     def api_settings():  # type: ignore[return]
         global INSTA_CHECK_INTERVAL, RANDOM_SLEEP_DIFF_LOW, RANDOM_SLEEP_DIFF_HIGH
         global STATUS_NOTIFICATION, FOLLOWERS_NOTIFICATION, ERROR_NOTIFICATION, WEBHOOK_ENABLED, WEBHOOK_URL, WEBHOOK_PROVIDER
-        global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS
+        global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_MEDIA
         global FOLLOWERS_CHURN_DETECTION, DEBUG_MODE, SESSION_USERNAME, VERBOSE_MODE
         global SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_SSL, SENDER_EMAIL, RECEIVER_EMAIL
         global SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS
@@ -4041,6 +4047,7 @@ def create_web_dashboard_app():
                 'proxy_url_set': bool(PROXY_URL),
                 'proxy_cert': PROXY_CERT_PATH,
                 'proxy_webhooks': PROXY_WEBHOOKS,
+                'proxy_media': PROXY_MEDIA,
                 'followers_churn': FOLLOWERS_CHURN_DETECTION,
                 'verbose_mode': VERBOSE_MODE,
                 'debug_mode': DEBUG_MODE,
@@ -7455,6 +7462,11 @@ def get_proxies():
     return {}
 
 
+# Returns the proxies for a media download, none when PROXY_MEDIA sends media directly
+def get_media_proxies():
+    return get_proxies() if PROXY_MEDIA else {}
+
+
 # Resolves an intentional operator-selected file path and requires it to name a regular file
 def resolve_existing_file_path(value, label) -> str:
     requested = str(value or "").strip()
@@ -7491,6 +7503,11 @@ def get_proxies_ssl():
     if PROXY_ENABLED and PROXY_CERT_PATH:
         return resolve_existing_file_path(PROXY_CERT_PATH, "proxy certificate")
     return True
+
+
+# Returns the requests verify argument for a media download, without the proxy certificate when media goes directly
+def get_media_proxies_ssl():
+    return get_proxies_ssl() if PROXY_MEDIA else VERIFY_SSL
 
 
 # Applies the current proxy and TLS verification settings to the instaloader bot's underlying requests session
@@ -8217,7 +8234,7 @@ def download_media(image_video_url, image_video_file_name, custom_mdate_ts=0) ->
         # Certificate verification follows VERIFY_SSL, which the local operator turns off only for an intercepting network
 
         # codeql[py/request-without-cert-validation]
-        image_video_response = req.get(image_video_url, headers={'User-Agent': USER_AGENT}, timeout=FUNCTION_TIMEOUT, stream=True, verify=get_proxies_ssl(), proxies=get_proxies())
+        image_video_response = req.get(image_video_url, headers={'User-Agent': USER_AGENT}, timeout=FUNCTION_TIMEOUT, stream=True, verify=get_media_proxies_ssl(), proxies=get_media_proxies())
         if image_video_response.status_code != 200:
             return f"{url_parts.hostname or 'the server'} answered HTTP {image_video_response.status_code}"
         too_large = f"the file is larger than {MEDIA_DOWNLOAD_MAX_BYTES // (1024 * 1024)} MiB"
@@ -11090,6 +11107,7 @@ def generate_config_dashboard(target_data, config_data):
         ("Webhook Errors", str(config_data.get('webhook_errors', '-'))),
         ("Proxy for Instagram", str(config_data.get('proxy_enabled', '-'))),
         ("Proxy for Webhooks", str(config_data.get('proxy_webhooks', '-'))),
+        ("Proxy for Media", str(config_data.get('proxy_media', '-'))),
         ("Proxy URL", str(config_data.get('proxy_url', '-'))[:50]),
         ("Proxy Certificate", str(config_data.get('proxy_cert', '-'))),
     ]
@@ -11946,6 +11964,7 @@ def get_dashboard_config_data(final_log_path=None, imgcat_exe=None, profile_pic_
         'proxy_url': 'Configured' if PROXY_URL else '',
         'proxy_cert': PROXY_CERT_PATH,
         'proxy_webhooks': PROXY_WEBHOOKS,
+        'proxy_media': PROXY_MEDIA,
         'email_notifications': STATUS_NOTIFICATION,
         'follower_notifications': FOLLOWERS_NOTIFICATION,
         'error_notifications': ERROR_NOTIFICATION
@@ -17513,7 +17532,7 @@ def doctor_monitoring_overrides(args):
                 parts.append(f"{option}={value}")
             else:
                 parts.extend((option, str(value)))
-    switches = (("status_notification", "--notify-status", True), ("followers_notification", "--notify-followers", True), ("error_notification", "--no-error-notify", False), ("webhook_enabled", "--webhook", True), ("no_webhook", "--no-webhook", True), ("webhook_status", "--webhook-status", True), ("webhook_followers", "--webhook-followers", True), ("webhook_errors", "--webhook-errors", True), ("skip_session", "--skip-session", True), ("skip_followers", "--skip-followers", True), ("skip_followings", "--skip-followings", True), ("followers_churn", "--followers-churn", True), ("skip_follow_changes", "--skip-follow-changes", True), ("skip_getting_story_details", "--skip-story-details", True), ("skip_getting_posts_details", "--skip-post-details", True), ("get_more_post_details", "--more-post-details", True), ("be_human", "--be-human", True), ("enable_jitter", "--enable-jitter", True), ("proxy_enabled", "--enable-proxy", True), ("proxy_webhooks", "--enable-proxy-webhooks", True), ("dashboard", "--dashboard", True), ("disable_dashboard", "--no-dashboard", True), ("web_dashboard", "--web-dashboard", True), ("no_web_dashboard", "--no-web-dashboard", True), ("do_not_detect_changed_profile_pic", "--no-profile-pic-detect", False), ("fetch_reels", "--fetch-reels", True), ("fetch_reels", "--no-fetch-reels", False), ("detect_collab_posts", "--no-detect-collab-posts", False), ("disable_logging", "--disable-logging", True), ("no_color", "--no-color", True), ("verbose_mode", "--verbose", True), ("debug_mode", "--debug", True))
+    switches = (("status_notification", "--notify-status", True), ("followers_notification", "--notify-followers", True), ("error_notification", "--no-error-notify", False), ("webhook_enabled", "--webhook", True), ("no_webhook", "--no-webhook", True), ("webhook_status", "--webhook-status", True), ("webhook_followers", "--webhook-followers", True), ("webhook_errors", "--webhook-errors", True), ("skip_session", "--skip-session", True), ("skip_followers", "--skip-followers", True), ("skip_followings", "--skip-followings", True), ("followers_churn", "--followers-churn", True), ("skip_follow_changes", "--skip-follow-changes", True), ("skip_getting_story_details", "--skip-story-details", True), ("skip_getting_posts_details", "--skip-post-details", True), ("get_more_post_details", "--more-post-details", True), ("be_human", "--be-human", True), ("enable_jitter", "--enable-jitter", True), ("proxy_enabled", "--enable-proxy", True), ("proxy_webhooks", "--enable-proxy-webhooks", True), ("proxy_media", "--no-proxy-media", False), ("dashboard", "--dashboard", True), ("disable_dashboard", "--no-dashboard", True), ("web_dashboard", "--web-dashboard", True), ("no_web_dashboard", "--no-web-dashboard", True), ("do_not_detect_changed_profile_pic", "--no-profile-pic-detect", False), ("fetch_reels", "--fetch-reels", True), ("fetch_reels", "--no-fetch-reels", False), ("detect_collab_posts", "--no-detect-collab-posts", False), ("disable_logging", "--disable-logging", True), ("no_color", "--no-color", True), ("verbose_mode", "--verbose", True), ("debug_mode", "--debug", True))
     for name, option, selected in switches:
         if getattr(args, name, None) is selected:
             parts.append(option)
@@ -19716,7 +19735,7 @@ def doctor_proxy_checks() -> List[DoctorCheck]:
         return [make_doctor_check("Configuration", "FAIL", detail, "", make_recovery_advice("config.invalid", detail, recovery_fix_with_guide(fix, PROXY_GUIDE_URL), False)) for detail, fix in problems]
     if not PROXY_ENABLED:
         return [make_doctor_check("Configuration", "PASS", "Proxy is disabled", "Instagram requests leave this machine directly")]
-    detail = f"Destination: {proxy_destination_display()}. Webhooks: {'through the proxy' if PROXY_WEBHOOKS else 'sent directly'}"
+    detail = f"Destination: {proxy_destination_display()}. Webhooks: {'through the proxy' if PROXY_WEBHOOKS else 'sent directly'}. Media: {'through the proxy' if PROXY_MEDIA else 'downloaded directly'}"
     if PROXY_CERT_PATH:
         detail += f". Certificate: {PROXY_CERT_PATH}"
     return [make_doctor_check("Configuration", "PASS", "Instagram requests go through a proxy", detail)]
@@ -20208,7 +20227,7 @@ def run_main():
     global CLI_CONFIG_PATH, CONFIG_DISCOVERY_DISABLED, CONFIG_DISCOVERED_IN_CWD, DOTENV_FILE, LOCAL_TIMEZONE, LIVENESS_REMINDER_SECONDS, SESSION_USERNAME, SESSION_PASSWORD, CSV_FILE, DISABLE_LOGGING, INSTA_LOGFILE, OUTPUT_DIR, STATUS_NOTIFICATION, FOLLOWERS_NOTIFICATION, ERROR_NOTIFICATION, INSTA_CHECK_INTERVAL, DETECT_CHANGED_PROFILE_PIC, RANDOM_SLEEP_DIFF_LOW, RANDOM_SLEEP_DIFF_HIGH, imgcat_exe, SKIP_SESSION, SKIP_FOLLOWERS, SKIP_FOLLOWINGS, SKIP_FOLLOW_CHANGES, SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS, SMTP_PASSWORD, stdout_bck, PROFILE_PIC_FILE_EMPTY, USER_AGENT, USER_AGENT_MOBILE, HTTP_BACKEND, CURL_CFFI_IMPERSONATE, FOLLOW_LIST_SOURCE, IDENTITY_BUDGET_PER_DAY, CIRCUIT_BREAKER, BE_HUMAN, ENABLE_JITTER, START_TIME_SCRIPT
     global DEBUG_MODE, VERBOSE_MODE, HOURS_VERBOSE, DASHBOARD_MODE, DASHBOARD_ENABLED, WEB_DASHBOARD_ENABLED, FOLLOWERS_CHURN_DETECTION, WEBHOOK_ENABLED, WEBHOOK_URL, WEBHOOK_PROVIDER, WEBHOOK_STATUS_NOTIFICATION, WEBHOOK_FOLLOWERS_NOTIFICATION, WEBHOOK_ERROR_NOTIFICATION, DASHBOARD_CONSOLE, DASHBOARD_DATA, FOLLOWERS_CHURN_AUTODISABLED, FOLLOWERS_CHURN_AUTODISABLED_REASON
     global WEB_DASHBOARD_HOST, WEB_DASHBOARD_PORT, WEB_DASHBOARD_TEMPLATE_DIR, mode_of_the_tool, DOWNLOAD_THUMBNAILS, THUMBNAILS_FORCED_BY_WEB, COLORED_OUTPUT, COLOR_THEME, TIME_FORMAT_12H, TRUNCATE_CHARS
-    global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, ADVANCED_FOLLOWER_FETCH, ADVANCED_FOLLOWEE_FETCH
+    global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_MEDIA, ADVANCED_FOLLOWER_FETCH, ADVANCED_FOLLOWEE_FETCH
     global SECRET_SOURCES, EXPORTED_SECRET_KEYS
 
     if "--generate-config" in sys.argv and not any(flag in sys.argv for flag in SECRET_ACTION_FLAGS):
@@ -20692,6 +20711,13 @@ def run_main():
         default=None,
         help="Enable use of proxy for webhook POST requests"
     )
+    session_opts.add_argument(
+        "--no-proxy-media",
+        dest="proxy_media",
+        action="store_false",
+        default=None,
+        help="Download profile pictures, posts, reels and stories without the proxy"
+    )
 
     # Features & output
     term_opts = parser.add_argument_group("Terminal dashboard")
@@ -21093,6 +21119,9 @@ def run_main():
 
     if args.proxy_webhooks is True:
         PROXY_WEBHOOKS = True
+
+    if args.proxy_media is False:
+        PROXY_MEDIA = False
 
     PROXY_STARTUP_ERRORS[:] = proxy_configuration_problems()
     if PROXY_STARTUP_ERRORS:
@@ -21677,6 +21706,7 @@ def run_main():
         summary_rows.append(StartupSummaryRow("  Proxy URL", str(mask_url_credentials(PROXY_URL))[:50], concise=True))
         summary_rows.append(StartupSummaryRow("  Proxy Certificate", PROXY_CERT_PATH or "-", concise=True))
         summary_rows.append(StartupSummaryRow("  Proxy for Webhooks", "Enabled" if PROXY_WEBHOOKS else "Disabled", concise=True))
+        summary_rows.append(StartupSummaryRow("  Proxy for Media", "Enabled" if PROXY_MEDIA else "Disabled", concise=True))
 
     summary_rows.extend(_startup_environment_rows(env_path))
 
