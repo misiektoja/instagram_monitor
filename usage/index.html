@@ -1928,19 +1928,22 @@
 <ul>
 <li><code>PROXY_CERT_PATH</code> or <code>--proxy-cert</code> selects a local CA certificate for HTTP clients. It applies only while <a href="../configuration/#tls-verification">TLS verification</a> is on. Browser follower lists use the browser's trust store instead, as described under <a href="../troubleshooting/#browser-proxy-certificates">Browser Proxy Certificates</a></li>
 <li><code>PROXY_WEBHOOKS</code> or <code>--enable-proxy-webhooks</code> also sends webhook requests through the proxy. It is off by default because some proxies do not allow these requests</li>
+<li><code>PROXY_MEDIA</code> set to <code>False</code> or <code>--no-proxy-media</code> downloads profile pictures, posts, reels and stories without the proxy. It is on by default</li>
 <li><code>IP_ADDRESS_URL</code> selects one trusted IP lookup URL or an ordered non-empty list of fallback URLs</li>
 </ul>
 <p><code>PROXY_URL</code> may contain a username and password. The tool masks it in output. Store it through an <a href="../configuration/#storing-secrets">environment variable or <code>.env</code> file</a>.</p>
+<p>Media is downloaded from Instagram's image server, <code>cdninstagram.com</code>. Some proxies refuse that server, for example a residential zone that requires identity verification answers <code>HTTP 402</code>. A profile picture download that fails this way names <code>through the proxy</code> and its <code>To fix:</code> line names both ways out: ask the proxy provider to allow the server, or set <code>PROXY_MEDIA = False</code>. With it off, the image server sees this machine's IP address while every other Instagram request still uses the proxy. It also keeps large downloads off a proxy that bills by traffic.</p>
 <p>A monitoring run stops when the proxy settings cannot work. <code>--doctor</code>, <code>--setup</code>, <code>--exposure</code>, <code>--clear-breaker</code>, <code>--analyze-follows</code> and the secret commands report the problem instead and continue with the proxy switched off, so you can use them to correct it. Because <code>PROXY_URL</code> is private and removed from messages that repeat it, the report describes what is wrong with the value rather than printing it.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-42-1" name="__codelineno-42-1" href="#__codelineno-42-1"></a><span class="na">PROXY_ENABLED</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">True</span>
 <a id="__codelineno-42-2" name="__codelineno-42-2" href="#__codelineno-42-2"></a><span class="na">PROXY_URL</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"http://user:pass@host:port"</span>
 <a id="__codelineno-42-3" name="__codelineno-42-3" href="#__codelineno-42-3"></a><span class="na">PROXY_CERT_PATH</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">""</span>
 <a id="__codelineno-42-4" name="__codelineno-42-4" href="#__codelineno-42-4"></a><span class="na">PROXY_WEBHOOKS</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">False</span>
-<a id="__codelineno-42-5" name="__codelineno-42-5" href="#__codelineno-42-5"></a><span class="na">IP_ADDRESS_URL</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">[</span>
-<a id="__codelineno-42-6" name="__codelineno-42-6" href="#__codelineno-42-6"></a><span class="w">    </span><span class="na">"https</span><span class="o">:</span><span class="s">//checkip.amazonaws.com",</span>
-<a id="__codelineno-42-7" name="__codelineno-42-7" href="#__codelineno-42-7"></a><span class="w">    </span><span class="na">"https</span><span class="o">:</span><span class="s">//api.ipify.org?format=json",</span>
-<a id="__codelineno-42-8" name="__codelineno-42-8" href="#__codelineno-42-8"></a><span class="w">    </span><span class="na">"https</span><span class="o">:</span><span class="s">//api.my-ip.io/v2/ip.json",</span>
-<a id="__codelineno-42-9" name="__codelineno-42-9" href="#__codelineno-42-9"></a><span class="na">]</span>
+<a id="__codelineno-42-5" name="__codelineno-42-5" href="#__codelineno-42-5"></a><span class="na">PROXY_MEDIA</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">True</span>
+<a id="__codelineno-42-6" name="__codelineno-42-6" href="#__codelineno-42-6"></a><span class="na">IP_ADDRESS_URL</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">[</span>
+<a id="__codelineno-42-7" name="__codelineno-42-7" href="#__codelineno-42-7"></a><span class="w">    </span><span class="na">"https</span><span class="o">:</span><span class="s">//checkip.amazonaws.com",</span>
+<a id="__codelineno-42-8" name="__codelineno-42-8" href="#__codelineno-42-8"></a><span class="w">    </span><span class="na">"https</span><span class="o">:</span><span class="s">//api.ipify.org?format=json",</span>
+<a id="__codelineno-42-9" name="__codelineno-42-9" href="#__codelineno-42-9"></a><span class="w">    </span><span class="na">"https</span><span class="o">:</span><span class="s">//api.my-ip.io/v2/ip.json",</span>
+<a id="__codelineno-42-10" name="__codelineno-42-10" href="#__codelineno-42-10"></a><span class="na">]</span>
 </code></pre></div>
 <p>The proxy IP check tries each endpoint in order without pausing between different providers. It waits for the long retry delay only after the complete list fails. Only valid IPv4 or IPv6 responses are displayed. See <a href="../configuration/#proxy-ip-lookup-endpoints">Proxy IP Lookup Endpoints</a> for validation and privacy details.</p>
 <p>The Python <code>requests</code> library reads <code>HTTP_PROXY</code>, <code>HTTPS_PROXY</code> and <code>NO_PROXY</code> from the process environment even when <code>PROXY_ENABLED</code> is <code>False</code>. Check and unset those variables if you need a direct connection.</p>
@@ -1951,7 +1954,7 @@
 <li><code>curl_cffi</code> (default): sends requests via <a href="https://github.com/lexiforest/curl_cffi">curl_cffi</a>, impersonating a real browser's TLS (JA3/JA4) and HTTP/2 fingerprint. This avoids fingerprint-based blocks where Instagram returns a spurious <code>HTTP 429</code> on the very first request even from a clean IP, a pattern most often seen on Linux builds (including Raspberry Pi OS) whose system TLS stack presents a fingerprint Instagram treats as automation.</li>
 <li><code>requests</code>: the stock <code>requests</code> / <code>urllib3</code> transport using the system TLS stack (the historical behavior).</li>
 </ul>
-<p>Both login modes use the selected backend. If <code>curl_cffi</code> is selected but not installed, the tool warns you and uses <code>requests</code> instead.</p>
+<p>Both login modes use the selected backend. If <code>curl_cffi</code> is selected but not installed, the tool warns you and uses <code>requests</code> instead. Instagram Monitor installs curl_cffi below 0.17, because 0.17 can fail to resolve Instagram's address on machines where the system lookup works. See <a href="../troubleshooting/#connection-problems">Connection Errors During Monitoring</a>.</p>
 <p>Select the backend with <code>HTTP_BACKEND</code> (or <code>--http-backend</code>) and choose which browser curl_cffi impersonates with <code>CURL_CFFI_IMPERSONATE</code> (or <code>--impersonate</code>):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-43-1" name="__codelineno-43-1" href="#__codelineno-43-1"></a><span class="na">HTTP_BACKEND</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"curl_cffi"</span>
 <a id="__codelineno-43-2" name="__codelineno-43-2" href="#__codelineno-43-2"></a><span class="na">CURL_CFFI_IMPERSONATE</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"auto"</span>
@@ -2067,7 +2070,7 @@
 </li>
 </ul>
 <p>Summary messages and errors that apply to the whole process are written to every active target log.</p>
-<p>Media downloads are limited to 100 MiB. Failed or invalid downloads leave any previously saved file intact.</p>
+<p>Media downloads are limited to 100 MiB. Failed or invalid downloads leave any previously saved file intact. A failed profile picture download names its cause, such as the HTTP status or a file error, and says when the answer came <a href="#routing-traffic-through-a-proxy">through the proxy</a>. A failure that lasts is reported once, then once an hour. <code>--debug</code> prints the cause for other media downloads.</p>
 <p><a id="detection-of-changed-profile-pictures"></a></p>
 <h2 id="detection-of-changed-profile-pictures">Detection of Changed Profile Pictures<a class="headerlink" href="#detection-of-changed-profile-pictures" title="Permanent link">&para;</a></h2>
 <p>Profile picture changes appear in console output. They can also be sent by email, Discord or ntfy when the matching status notification settings are enabled.</p>

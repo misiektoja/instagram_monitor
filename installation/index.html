@@ -1175,7 +1175,7 @@
 <p><strong>Python path</strong>:</p>
 <ul>
 <li><a href="https://www.python.org/downloads/">Python</a> 3.10 or higher</li>
-<li>Core libraries: <a href="https://github.com/instaloader/instaloader">instaloader</a> 4.16 or later, <code>requests</code>, <a href="https://github.com/lexiforest/curl_cffi">curl_cffi</a>, <code>python-dateutil</code>, <code>pytz</code>, <code>tzlocal</code>, <code>python-dotenv</code>, <code>tqdm</code>, <code>rich</code>, <code>flask</code>, <code>jinja2</code></li>
+<li>Core libraries: <a href="https://github.com/instaloader/instaloader">instaloader</a> 4.16 or later, <code>requests</code>, <a href="https://github.com/lexiforest/curl_cffi">curl_cffi</a> below 0.17, <code>python-dateutil</code>, <code>pytz</code>, <code>tzlocal</code>, <code>python-dotenv</code>, <code>tqdm</code>, <code>rich</code>, <code>flask</code>, <code>jinja2</code></li>
 <li><a href="https://github.com/n8henrie/pycookiecheat">pycookiecheat</a> is optional and is needed only to import cookies from Chrome, Brave or Chromium</li>
 <li><a href="https://pypi.org/project/wcwidth/">wcwidth</a> is optional and is needed only to measure display width for <code>TRUNCATE_CHARS</code></li>
 <li><a href="https://github.com/microsoft/playwright-python">Playwright</a> is optional and is needed only for the experimental browser follower list source</li>
@@ -1204,7 +1204,7 @@
 <p>It should work on other versions of macOS, Linux, Unix and Windows as well.</p>
 <p><a id="new-to-python-check-and-install"></a></p>
 <h2 id="new-to-python-check-and-install">New to Python: check and install<a class="headerlink" href="#new-to-python-check-and-install" title="Permanent link">&para;</a></h2>
-<p>Use this section if you are new to Python or do not know what is already installed. The platform sections only prepare Python and <code>pip</code>. Everyone then uses the same Instagram Monitor installation and setup commands. Instagram Monitor requires Python 3.10 or newer and is currently tested through Python 3.14.</p>
+<p>Use this section if you are new to Python or do not know what is already installed. The platform sections only prepare Python and <code>pip</code>. Everyone then uses the same Instagram Monitor installation and setup commands. Instagram Monitor requires Python 3.10 or newer and is currently tested through Python 3.15.</p>
 <h3 id="check-whether-instagram-monitor-is-already-installed">Check whether Instagram Monitor is already installed<a class="headerlink" href="#check-whether-instagram-monitor-is-already-installed" title="Permanent link">&para;</a></h3>
 <p>Open Windows PowerShell on Windows or Terminal on macOS and Linux then run:</p>
 <div class="highlight"><pre><span></span><code>instagram_monitor --version
@@ -1247,13 +1247,13 @@ pip --version
 <p>If either command fails:</p>
 <ol>
 <li>
-<p>Open the official <a href="https://www.python.org/downloads/macos/">Python downloads for macOS</a>. Select the latest stable Python 3.14 release then download its <strong>macOS 64-bit universal2 installer</strong>. This single installer supports Apple Silicon and Intel Macs.</p>
+<p>Open the official <a href="https://www.python.org/downloads/macos/">Python downloads for macOS</a>. Select the latest stable Python 3.15 release then download its <strong>macOS 64-bit universal2 installer</strong>. This single installer supports Apple Silicon and Intel Macs.</p>
 </li>
 <li>
 <p>Open the downloaded <code>.pkg</code> file. Keep the standard options, select <strong>Continue</strong> through the installer then enter your macOS password when requested.</p>
 </li>
 <li>
-<p>Open the new <strong>Python 3.14</strong> folder in Applications then double-click <strong>Install Certificates.command</strong>. Wait until its Terminal window reports <code>update complete</code> then close that window.</p>
+<p>Open the new <strong>Python 3.15</strong> folder in Applications then double-click <strong>Install Certificates.command</strong>. Wait until its Terminal window reports <code>update complete</code> then close that window.</p>
 </li>
 <li>
 <p>Close Terminal then open it again.</p>
@@ -1363,7 +1363,7 @@ pipx install instagram_monitor
 <div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>pip<span class="w"> </span>install<span class="w"> </span>-r<span class="w"> </span>requirements.txt
 </code></pre></div>
 <p>You can install the core dependencies directly if you downloaded only the script:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>pip<span class="w"> </span>install<span class="w"> </span>instaloader<span class="w"> </span>requests<span class="w"> </span>curl_cffi<span class="w"> </span>python-dateutil<span class="w"> </span>pytz<span class="w"> </span>tzlocal<span class="w"> </span>python-dotenv<span class="w"> </span>tqdm<span class="w"> </span>rich<span class="w"> </span>flask<span class="w"> </span>jinja2
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>pip<span class="w"> </span>install<span class="w"> </span>instaloader<span class="w"> </span>requests<span class="w"> </span><span class="s2">"curl_cffi&lt;0.17"</span><span class="w"> </span>python-dateutil<span class="w"> </span>pytz<span class="w"> </span>tzlocal<span class="w"> </span>python-dotenv<span class="w"> </span>tqdm<span class="w"> </span>rich<span class="w"> </span>flask<span class="w"> </span>jinja2
 </code></pre></div>
 <p>To import from Chrome, Brave or Chromium on macOS or Linux, also install <code>pycookiecheat</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"pycookiecheat&gt;=0.8"</span>
