@@ -58,6 +58,16 @@ def test_the_shared_verify_argument_follows_the_setting(im_module, tls_setting, 
     assert im_module.get_proxies_ssl() is verify
 
 
+@pytest.mark.parametrize("verify", [True, False])
+@pytest.mark.parametrize("proxy_media", [True, False])
+# Verifies a media download follows the setting whether or not it uses the proxy
+def test_the_media_verify_argument_follows_the_setting(im_module, tls_setting, verify, proxy_media):
+    tls_setting.setattr(im_module, "VERIFY_SSL", verify)
+    tls_setting.setattr(im_module, "PROXY_MEDIA", proxy_media)
+
+    assert im_module.get_media_proxies_ssl() is verify
+
+
 # Verifies a proxy certificate is used only while verification is on, since an off switch cannot check one
 def test_a_proxy_certificate_is_ignored_while_verification_is_off(im_module, tls_setting, tmp_path):
     certificate = tmp_path / "proxy-ca.pem"
@@ -201,7 +211,7 @@ def test_certificates_are_verified_by_default(im_module):
 
 HTTP_METHODS = frozenset(("get", "post", "put", "patch", "delete", "head", "options", "request"))
 # The expressions that carry the TLS decision, so a call passing anything else is a second opinion
-VERIFY_ARGUMENTS = frozenset(("get_proxies_ssl()", "verify",))
+VERIFY_ARGUMENTS = frozenset(("get_proxies_ssl()", "get_media_proxies_ssl()", "verify",))
 # A guard against the sweep silently matching nothing after a rename: the tool has 4 call sites today
 MINIMUM_HTTP_CALL_SITES = 4
 

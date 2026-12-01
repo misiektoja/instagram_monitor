@@ -5,6 +5,8 @@ import os
 import uuid
 from pathlib import Path
 
+import pytest
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ARTIFACT_ROOT = PROJECT_ROOT / "local" / "test_artifacts"
@@ -269,4 +271,67 @@ class TestProfilePictureWorkflows:
 
         im_module.detect_changed_profile_picture("target", "https://example.com/profile.jpg", str(artifact_dir / "profile.jpg"), str(artifact_dir / "profile.tmp.jpg"), str(artifact_dir / "profile.old.jpg"), "", "", 60, False, 1)
 
-        assert "* Error saving profile picture: scontent.cdninstagram.com answered HTTP 403" in capsys.readouterr().out
+        output = capsys.readouterr().out
+        assert "* Error: Error saving profile picture: scontent.cdninstagram.com answered HTTP 403" in output
+        assert "To fix: Open an issue with this output if the failure continues" in output
+
+    # A failure answered through the proxy points at the proxy and the setting that goes around it
+    @pytest.mark.parametrize("saved", [True, False], ids=["check", "first save"])
+    def test_failure_through_the_proxy_points_at_the_proxy(self, im_module, monkeypatch, capsys, saved):
+        artifact_dir = _profile_picture_artifact_dir()
+        profile_pic = artifact_dir / "profile.jpg"
+        if saved:
+            _write_payload(profile_pic, _jpeg(320, 320, b"picture"), 1700000000)
+        _patch_quiet_output(im_module, monkeypatch)
+        monkeypatch.setattr(im_module, "download_media", lambda url, file_name, custom_mdate_ts=0: "scontent.cdninstagram.com answered HTTP 402 through the proxy")
+
+        im_module.detect_changed_profile_picture("target", "https://example.com/profile.jpg", str(profile_pic), str(artifact_dir / "profile.tmp.jpg"), str(artifact_dir / "profile.old.jpg"), "", "", 60, False, 2)
+
+        output = capsys.readouterr().out
+        assert "scontent.cdninstagram.com answered HTTP 402 through the proxy" in output
+        assert "PROXY_MEDIA = False" in output and "--no-proxy-media" in output
+        assert im_module.PROXY_GUIDE_URL in output
+        assert "Open an issue" not in output
+
+    # A lasting failure is reported when new, when its cause changes and when the hourly reminder is due
+    @pytest.mark.parametrize("saved", [True, False], ids=["check", "first save"])
+    def test_lasting_failure_is_not_repeated_at_every_check(self, im_module, monkeypatch, capsys, saved):
+        artifact_dir = _profile_picture_artifact_dir()
+        profile_pic = artifact_dir / "profile.jpg"
+        if saved:
+            _write_payload(profile_pic, _jpeg(320, 320, b"picture"), 1700000000)
+        _patch_quiet_output(im_module, monkeypatch)
+        clock = [1000.0]
+        monkeypatch.setattr(im_module.time, "monotonic", lambda: clock[0])
+
+        # Runs one check whose download fails for the given reason and returns what it printed
+        def check(reason):
+            monkeypatch.setattr(im_module, "download_media", lambda url, file_name, custom_mdate_ts=0: reason)
+            im_module.detect_changed_profile_picture("target", "https://example.com/profile.jpg", str(profile_pic), str(artifact_dir / "profile.tmp.jpg"), str(artifact_dir / "profile.old.jpg"), "", "", 60, False, 2)
+            return capsys.readouterr().out
+
+        assert "answered HTTP 402" in check("scontent-a.cdninstagram.com answered HTTP 402 through the proxy")
+        # The image server's host name changes between checks, which is not a new cause
+        assert check("scontent-b.cdninstagram.com answered HTTP 402 through the proxy") == ""
+        assert "answered HTTP 403" in check("scontent-b.cdninstagram.com answered HTTP 403")
+        assert check("scontent-b.cdninstagram.com answered HTTP 403") == ""
+        clock[0] += im_module.OUTAGE_REMINDER_SECONDS
+        assert "answered HTTP 403" in check("scontent-b.cdninstagram.com answered HTTP 403")
+
+    # A download that works again clears the record, so the next failure is reported at once
+    def test_a_saved_picture_clears_the_reported_failure(self, im_module, monkeypatch, capsys):
+        artifact_dir = _profile_picture_artifact_dir()
+        profile_pic = artifact_dir / "profile.jpg"
+        arguments = ("target", "https://example.com/profile.jpg", str(profile_pic), str(artifact_dir / "profile.tmp.jpg"), str(artifact_dir / "profile.old.jpg"), "", "", 60, False, 2)
+        _patch_quiet_output(im_module, monkeypatch)
+        monkeypatch.setattr(im_module, "log_activity", lambda *args, **kwargs: None)
+        monkeypatch.setattr(im_module, "download_media", lambda url, file_name, custom_mdate_ts=0: "scontent.cdninstagram.com answered HTTP 403")
+        im_module.detect_changed_profile_picture(*arguments)
+        monkeypatch.setattr(im_module, "download_media", lambda url, file_name, custom_mdate_ts=0: _write_payload(Path(file_name), _jpeg(320, 320, b"picture"), 1710000000))
+        im_module.detect_changed_profile_picture(*arguments)
+        profile_pic.unlink()
+        capsys.readouterr()
+        monkeypatch.setattr(im_module, "download_media", lambda url, file_name, custom_mdate_ts=0: "scontent.cdninstagram.com answered HTTP 403")
+        im_module.detect_changed_profile_picture(*arguments)
+
+        assert "answered HTTP 403" in capsys.readouterr().out

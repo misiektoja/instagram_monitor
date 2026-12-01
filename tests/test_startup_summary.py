@@ -180,6 +180,20 @@ def test_banner_dynamic_version_line(im_module, monkeypatch, capsys):
     assert capsys.readouterr().out == im_module.STARTUP_BANNER + "\n" + (" " * BODY_COLUMN) + "v9.9-test\n\n"
 
 
+# Verifies a run behind a proxy says whether media downloads use it
+@pytest.mark.parametrize("flags,expected", [((), "Enabled"), (("--no-proxy-media",), "Disabled")])
+def test_the_proxy_rows_name_the_media_setting(im_module, monkeypatch, capsys, tmp_path, flags, expected):
+    # The run writes these on the module, so they are registered for restoring first
+    for name, value in (("PROXY_ENABLED", False), ("PROXY_URL", ""), ("PROXY_MEDIA", True)):
+        monkeypatch.setattr(im_module, name, value)
+    monkeypatch.setattr(im_module, "get_ip_address", lambda *args, **kwargs: "203.0.113.7")
+    output = rendered_summary(im_module, monkeypatch, capsys, tmp_path, "--enable-proxy", "--proxy-url", "http://127.0.0.1:9", *flags)
+
+    rows = [line for line in output.splitlines() if "Proxy for Media:" in line]
+    assert len(rows) == 1, output
+    assert rows[0].split(":", 1)[1].strip() == expected
+
+
 # Verifies the default view names the reels setting either way, since a run that no longer fetches them has to say so
 @pytest.mark.parametrize("flag,expected", [("--no-fetch-reels", "False"), ("--fetch-reels", "True")])
 def test_the_concise_view_names_the_reels_setting(im_module, monkeypatch, capsys, tmp_path, flag, expected):

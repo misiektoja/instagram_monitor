@@ -1,6 +1,8 @@
 """Offline tests for bounded atomic media downloads."""
 
+import socketserver
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -122,6 +124,17 @@ class TestMediaDownloadFailureReasons:
 
         assert reason == "scontent.cdninstagram.com answered HTTP 403"
 
+    # A status received through the configured proxy says so, since the proxy may have sent it
+    def test_refused_download_through_a_proxy_names_the_proxy(self, im_module, monkeypatch):
+        ARTIFACT_ROOT.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(im_module, "PROXY_ENABLED", True)
+        monkeypatch.setattr(im_module, "PROXY_URL", "http://proxy.example:8080")
+        monkeypatch.setattr(im_module.req, "get", lambda *args, **kwargs: FakeMediaResponse(status_code=402))
+        with tempfile.TemporaryDirectory(dir=ARTIFACT_ROOT) as directory_name:
+            reason = im_module.download_media("https://scontent.cdninstagram.com/photo.jpg", str(Path(directory_name) / "photo.jpg"))
+
+        assert reason == "scontent.cdninstagram.com answered HTTP 402 through the proxy"
+
     # A reply that is not media names its content type
     def test_non_media_reply_names_its_content_type(self, im_module, monkeypatch):
         ARTIFACT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -181,6 +194,60 @@ class TestMediaDownloadFailureReasons:
 
         assert im_module.save_pic_video("https://scontent.cdninstagram.com/photo.jpg", str(ARTIFACT_ROOT / "unused.jpg")) is False
         assert "scontent.cdninstagram.com answered HTTP 429" in capsys.readouterr().out
+
+
+# Refuses every tunnel with HTTP 402, as a proxy that does not allow a site
+class _RefusingProxy(socketserver.StreamRequestHandler):
+    # Reads the CONNECT request and answers it with the refusal
+    def handle(self):
+        while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+            pass
+        self.wfile.write(b"HTTP/1.1 402 Payment Required\r\nContent-Length: 0\r\n\r\n")
+
+
+class TestMediaProxyRouting:
+    # Runs one refused download behind a configured proxy and returns the routing arguments with the reason
+    def _routing(self, im_module, monkeypatch):
+        seen = {}
+
+        # Records how the download was routed
+        def get(url, **kwargs):
+            seen.update(kwargs)
+            return FakeMediaResponse(status_code=403)
+
+        monkeypatch.setattr(im_module, "PROXY_ENABLED", True)
+        monkeypatch.setattr(im_module, "PROXY_URL", "http://proxy.example:8080")
+        monkeypatch.setattr(im_module.req, "get", get)
+        return seen, im_module.download_media("https://scontent.cdninstagram.com/photo.jpg", str(ARTIFACT_ROOT / "unused.jpg"))
+
+    # Media uses the proxy unless the setting says otherwise
+    def test_media_goes_through_the_proxy_by_default(self, im_module, monkeypatch):
+        seen, reason = self._routing(im_module, monkeypatch)
+
+        assert seen["proxies"] == {"http": "http://proxy.example:8080", "https": "http://proxy.example:8080"}
+        assert reason == "scontent.cdninstagram.com answered HTTP 403 through the proxy"
+
+    # With PROXY_MEDIA off the download leaves directly, without the proxy certificate
+    def test_proxy_media_off_downloads_directly(self, im_module, monkeypatch):
+        monkeypatch.setattr(im_module, "PROXY_MEDIA", False)
+        monkeypatch.setattr(im_module, "PROXY_CERT_PATH", "missing-proxy-ca.pem")
+        seen, reason = self._routing(im_module, monkeypatch)
+
+        assert seen["proxies"] == {}
+        assert seen["verify"] is True
+        assert reason == "scontent.cdninstagram.com answered HTTP 403"
+
+    # A proxy that refuses the tunnel raises instead of answering, and the reason still names the proxy
+    def test_refused_tunnel_names_the_proxy(self, im_module, monkeypatch):
+        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), _RefusingProxy) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            monkeypatch.setattr(im_module, "PROXY_ENABLED", True)
+            monkeypatch.setattr(im_module, "PROXY_URL", f"http://127.0.0.1:{server.server_address[1]}")
+            # A loopback address stands in for the image server, since the suite refuses any other host
+            reason = im_module.download_media("https://127.0.0.1:9/photo.jpg?oh=signature", str(ARTIFACT_ROOT / "unused.jpg"))
+            server.shutdown()
+
+        assert reason == "127.0.0.1 could not be reached through the proxy (Tunnel connection failed: 402 Payment Required)"
 
 
 class TestShortcodePathSafety:

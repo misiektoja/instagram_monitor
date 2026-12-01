@@ -25,7 +25,7 @@ def clean_command_context(monkeypatch):
 
 # Preserves explicit values and disabled switches without disclosing command-line credentials
 def test_doctor_command_preserves_monitoring_settings(capsys):
-    args = argparse.Namespace(check_interval=321, csv_file="output with spaces.csv", truncate=0, error_notification=False, no_webhook=True, do_not_detect_changed_profile_pic=False, fetch_reels=False, session_password="private-command-value", webhook_url="private-command-value", proxy_url="private-command-value")
+    args = argparse.Namespace(check_interval=321, csv_file="output with spaces.csv", truncate=0, error_notification=False, no_webhook=True, do_not_detect_changed_profile_pic=False, fetch_reels=False, proxy_media=False, session_password="private-command-value", webhook_url="private-command-value", proxy_url="private-command-value")
     monitor.print_doctor_next_steps(["example.user"], "none", "none", cli_args=args)
     output = capsys.readouterr().out
     command = next(line.strip() for line in output.splitlines() if line.startswith("    "))
@@ -37,6 +37,7 @@ def test_doctor_command_preserves_monitoring_settings(capsys):
     assert "--no-webhook" in tokens
     assert "--no-profile-pic-detect" in tokens
     assert "--no-fetch-reels" in tokens
+    assert "--no-proxy-media" in tokens
     assert tokens[tokens.index("--session-password") + 1] == "SESSION_PASSWORD"
     assert tokens[tokens.index("--webhook-url") + 1] == "WEBHOOK_URL"
     assert tokens[tokens.index("--proxy-url") + 1] == "PROXY_URL"
