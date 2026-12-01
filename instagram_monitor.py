@@ -14797,6 +14797,59 @@ class _MonitorRestart:
     manual_recheck: bool
 
 
+# Seconds a start that failed on the network waits before it is tried again, doubled per failed start up to the cap
+STARTUP_RETRY_SECONDS = 60
+STARTUP_RETRY_MAX_SECONDS = 900
+
+# Recovery codes of the failures a start is tried again for, since they pass without a change to the tool
+STARTUP_RETRY_CODES = frozenset({"network.dns", "network.unavailable"})
+
+# Failed starts per target since its last completed first load
+STARTUP_RETRIES: Dict[str, int] = {}
+
+
+# Returns the wait after the given number of failed starts
+def startup_backoff(failed: int) -> int:
+    return min(STARTUP_RETRY_SECONDS * 2 ** min(failed, 8), STARTUP_RETRY_MAX_SECONDS)
+
+
+# Waits until the startup connectivity check passes, since a device can start before its network is up
+def wait_for_connectivity() -> None:
+    # The first failed check prints its cause, later ones only that the wait goes on
+    connected = check_internet()
+    failed = 0
+    while not connected:
+        delay = startup_backoff(failed)
+        print(f"\n* Checking again in {display_time(delay)}" if failed == 0 else f"* Still no connectivity, checking again in {display_time(delay)}")
+        failed += 1
+        interruptible_sleep(delay)
+        connected = check_internet(quiet=True)
+    if failed:
+        print("* Connectivity is back\n")
+
+
+# Counts a start that failed on the network and returns the seconds until it is tried again, None for any other failure
+def startup_retry_delay(user: str, error_msg: str) -> Optional[int]:
+    if classify_recovery_error(error_msg).code not in STARTUP_RETRY_CODES:
+        return None
+    failed = STARTUP_RETRIES.get(user, 0)
+    STARTUP_RETRIES[user] = failed + 1
+    return startup_backoff(failed)
+
+
+# Returns the note a failed start adds to its error line when it will be tried again
+def startup_retry_note(delay: Optional[int]) -> str:
+    return f" (retrying in {display_time(delay)})" if delay is not None else ""
+
+
+# Waits out the delay of a failed start and returns the restart that tries it again, or None when stopped meanwhile
+def retry_startup(user: str, delay: int, csv_file_name, manual_recheck, stop_event) -> Optional[_MonitorRestart]:
+    update_ui_data(targets={user: {'status': f"Retrying in {display_time(delay)}"}})
+    if interruptible_sleep(delay, stop_event):
+        return None
+    return _MonitorRestart(csv_file_name, manual_recheck)
+
+
 # Monitors activity of the specified Instagram user, starting a fresh pass whenever live settings change
 def instagram_monitor_user(user, csv_file_name, skip_session, skip_followers, skip_followings, skip_getting_story_details, skip_getting_posts_details, get_more_post_details, wait_for_prev_user=None, signal_loading_complete=None, stop_event=None, user_root_path=None, manual_recheck=False, skip_follow_changes=False):
     # A settings or session change rebuilds the monitoring context. Looping keeps the stack flat
@@ -14914,10 +14967,13 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
 
             except Exception as e:
                 error_msg = format_error_message(e)
-                print(f"* Session error for {user}: {error_msg}")
+                retry_in = startup_retry_delay(user, error_msg)
+                print(f"* Session error for {user}: {error_msg}{startup_retry_note(retry_in)}")
                 print_fix_hint(error_msg)
                 print_cur_ts(newline=True)
                 log_activity(f"Session error: {error_msg}", user=user)
+                if retry_in is not None:
+                    return retry_startup(user, retry_in, csv_file_name, manual_recheck, stop_event)
 
                 if WEB_DASHBOARD_ENABLED:
                     update_ui_data(targets={user: {'status': 'Paused: Session re-login required'}})
@@ -15095,13 +15151,16 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
     except Exception as e:
         _thread_local.in_partial_line = False
         error_msg = format_error_message(e)
-        print(f"* Error: {error_msg}")
+        retry_in = startup_retry_delay(user, error_msg)
+        print(f"* Error: {error_msg}{startup_retry_note(retry_in)}")
         # Detect a flagged session/IP up front so the specific flagged guidance below replaces the generic fix hint
         session_flagged = note_authenticated_failure(error_msg, user, bot)
         if not session_flagged:
             print_fix_hint(error_msg)
         print_cur_ts(newline=True)
         log_activity(f"Error: {error_msg}", user=user)
+        if retry_in is not None and not session_flagged:
+            return retry_startup(user, retry_in, csv_file_name, manual_recheck, stop_event)
 
         # Handle session recovery for automated checks/challenge errors
         if session_flagged:
@@ -15285,8 +15344,11 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
             close_pbar()
             error_msg = format_error_message(e)
             note_instagram_failure(error_msg, user, bot)
-            print(f"* Error while getting followers: {error_msg}")
+            retry_in = startup_retry_delay(user, error_msg)
+            print(f"* Error while getting followers: {error_msg}{startup_retry_note(retry_in)}")
             print_fix_hint(error_msg)
+            if retry_in is not None:
+                return retry_startup(user, retry_in, csv_file_name, manual_recheck, stop_event)
             update_ui_data(targets={user: {'status': 'Error: ' + error_msg}})
             if threading.current_thread() is threading.main_thread():
                 sys.exit(1)
@@ -15426,8 +15488,11 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
             close_pbar()
             error_msg = format_error_message(e)
             note_instagram_failure(error_msg, user, bot)
-            print(f"* Error while getting followings: {error_msg}")
+            retry_in = startup_retry_delay(user, error_msg)
+            print(f"* Error while getting followings: {error_msg}{startup_retry_note(retry_in)}")
             print_fix_hint(error_msg)
+            if retry_in is not None:
+                return retry_startup(user, retry_in, csv_file_name, manual_recheck, stop_event)
             update_ui_data(targets={user: {'status': 'Error: ' + error_msg}})
             if threading.current_thread() is threading.main_thread():
                 sys.exit(1)
@@ -15984,6 +16049,9 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
 
     alive_since = int(time.time())
     mark_monitoring_started()
+
+    # The first load completed, so a later failed start waits the short delay again
+    STARTUP_RETRIES.pop(user, None)
 
     # Primary loop
     consecutive_main_errors = 0
@@ -21313,8 +21381,8 @@ def run_main():
         print_recovery_error(context="config", summary="Invalid settings: " + ". ".join(boolean_errors))
         sys.exit(1)
 
-    if not args.analyze_follows and not check_internet():
-        sys.exit(1)
+    if not args.analyze_follows:
+        wait_for_connectivity()
 
     # Offline follow analysis: read the saved lists, print the result and exit without network requests
     if getattr(args, "analyze_follows", False):
