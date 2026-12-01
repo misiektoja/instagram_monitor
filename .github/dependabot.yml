@@ -39,6 +39,10 @@ updates:
       python-minor-and-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      # Capped on purpose: 0.17 resolves host names with its own resolver instead of the system one
+      - dependency-name: "curl_cffi"
+        versions: [">=0.17"]
     commit-message:
       prefix: "build"
 

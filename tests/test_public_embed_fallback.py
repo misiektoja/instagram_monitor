@@ -45,7 +45,7 @@ def _bot(im_module, monkeypatch, payload=None):
     response = Mock(status_code=200, text=_html(payload or _payload()), headers={})
     session = Mock()
     session.get.return_value = response
-    context = SimpleNamespace(is_logged_in=False, request_timeout=20, _session=session,
+    context = SimpleNamespace(is_logged_in=False, request_timeout=20, max_connection_attempts=3, _session=session,
                               do_sleep=Mock(), _rate_controller=Mock(), get_iphone_json=Mock(),
                               get_page_data=Mock(return_value=_page()))
     context.get_iphone_json.side_effect = im_module.instaloader.exceptions.QueryReturnedBadRequestException(
@@ -153,6 +153,26 @@ def test_not_found_lookup_reads_the_public_sources(im_module, monkeypatch):
     profile = im_module.profile_from_username_resilient(bot, "target")
     assert (profile.userid, profile.followers, profile.followees, profile.biography, profile.mediacount) == (77, 12, 5, "Page biography", 20)
     assert bot.context.get_iphone_json.call_count == 1
+
+
+# The lookup is asked once whatever the client's attempt limit, since Instaloader would repeat a 404 or 400.
+@pytest.mark.parametrize("gone", [True, False], ids=["404", "400"])
+def test_anonymous_lookup_is_asked_without_retries(im_module, monkeypatch, gone):
+    bot, _ = _bot(im_module, monkeypatch)
+    if gone:
+        _not_found(im_module, bot)
+    limits = []
+    refused = bot.context.get_iphone_json.side_effect
+
+    def get_iphone_json(path, params):
+        limits.append(bot.context.max_connection_attempts)
+        raise refused
+
+    bot.context.get_iphone_json = get_iphone_json
+    im_module._anonymous_profile_info(bot, "target")
+
+    assert limits == [1]
+    assert bot.context.max_connection_attempts == 3
 
 
 # Once an account proves the lookup is gone, other targets go to the public sources without asking it.
@@ -416,8 +436,9 @@ def test_unknown_fields_do_not_load_lazily(im_module, monkeypatch):
     profile = im_module.profile_from_username_resilient(bot, "target")
     bot.context.get_json = Mock(side_effect=AssertionError("lazy metadata request"))
     profile._obtain_metadata()
-    assert profile.is_business_account is None
-    assert profile.external_url is None
+    # Fields the snapshot lacks and Instaloader reads without a sign-in
+    assert profile.igtvcount is None
+    assert profile.blocked_by_viewer is None
     bot.context.get_json.assert_not_called()
 
 

@@ -18,7 +18,7 @@ Choose either the Python path or the container path.
 **Python path**:
 
 - [Python](https://www.python.org/downloads/) 3.10 or higher
-- Core libraries: [instaloader](https://github.com/instaloader/instaloader) 4.16 or later, `requests`, [curl_cffi](https://github.com/lexiforest/curl_cffi), `python-dateutil`, `pytz`, `tzlocal`, `python-dotenv`, `tqdm`, `rich`, `flask`, `jinja2`
+- Core libraries: [instaloader](https://github.com/instaloader/instaloader) 4.16 or later, `requests`, [curl_cffi](https://github.com/lexiforest/curl_cffi) below 0.17, `python-dateutil`, `pytz`, `tzlocal`, `python-dotenv`, `tqdm`, `rich`, `flask`, `jinja2`
 - [pycookiecheat](https://github.com/n8henrie/pycookiecheat) is optional and is needed only to import cookies from Chrome, Brave or Chromium
 - [wcwidth](https://pypi.org/project/wcwidth/) is optional and is needed only to measure display width for `TRUNCATE_CHARS`
 - [Playwright](https://github.com/microsoft/playwright-python) is optional and is needed only for the experimental browser follower list source
@@ -49,7 +49,7 @@ It should work on other versions of macOS, Linux, Unix and Windows as well.
 <a id="new-to-python-check-and-install"></a>
 ## New to Python: check and install
 
-Use this section if you are new to Python or do not know what is already installed. The platform sections only prepare Python and `pip`. Everyone then uses the same Instagram Monitor installation and setup commands. Instagram Monitor requires Python 3.10 or newer and is currently tested through Python 3.14.
+Use this section if you are new to Python or do not know what is already installed. The platform sections only prepare Python and `pip`. Everyone then uses the same Instagram Monitor installation and setup commands. Instagram Monitor requires Python 3.10 or newer and is currently tested through Python 3.15.
 
 ### Check whether Instagram Monitor is already installed
 
@@ -100,11 +100,11 @@ If both commands work and Python reports version 3.10 or newer, skip to [Install
 
 If either command fails:
 
-1. Open the official [Python downloads for macOS](https://www.python.org/downloads/macos/). Select the latest stable Python 3.14 release then download its **macOS 64-bit universal2 installer**. This single installer supports Apple Silicon and Intel Macs.
+1. Open the official [Python downloads for macOS](https://www.python.org/downloads/macos/). Select the latest stable Python 3.15 release then download its **macOS 64-bit universal2 installer**. This single installer supports Apple Silicon and Intel Macs.
 
 2. Open the downloaded `.pkg` file. Keep the standard options, select **Continue** through the installer then enter your macOS password when requested.
 
-3. Open the new **Python 3.14** folder in Applications then double-click **Install Certificates.command**. Wait until its Terminal window reports `update complete` then close that window.
+3. Open the new **Python 3.15** folder in Applications then double-click **Install Certificates.command**. Wait until its Terminal window reports `update complete` then close that window.
 
 4. Close Terminal then open it again.
 
@@ -229,7 +229,7 @@ pip install -r requirements.txt
 You can install the core dependencies directly if you downloaded only the script:
 
 ```sh
-pip install instaloader requests curl_cffi python-dateutil pytz tzlocal python-dotenv tqdm rich flask jinja2
+pip install instaloader requests "curl_cffi<0.17" python-dateutil pytz tzlocal python-dotenv tqdm rich flask jinja2
 ```
 
 To import from Chrome, Brave or Chromium on macOS or Linux, also install `pycookiecheat`:

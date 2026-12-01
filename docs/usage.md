@@ -606,9 +606,12 @@ Additional options:
 
 - `PROXY_CERT_PATH` or `--proxy-cert` selects a local CA certificate for HTTP clients. It applies only while [TLS verification](configuration.md#tls-verification) is on. Browser follower lists use the browser's trust store instead, as described under [Browser Proxy Certificates](troubleshooting.md#browser-proxy-certificates)
 - `PROXY_WEBHOOKS` or `--enable-proxy-webhooks` also sends webhook requests through the proxy. It is off by default because some proxies do not allow these requests
+- `PROXY_MEDIA` set to `False` or `--no-proxy-media` downloads profile pictures, posts, reels and stories without the proxy. It is on by default
 - `IP_ADDRESS_URL` selects one trusted IP lookup URL or an ordered non-empty list of fallback URLs
 
 `PROXY_URL` may contain a username and password. The tool masks it in output. Store it through an [environment variable or `.env` file](configuration.md#storing-secrets).
+
+Media is downloaded from Instagram's image server, `cdninstagram.com`. Some proxies refuse that server, for example a residential zone that requires identity verification answers `HTTP 402`. A profile picture download that fails this way names `through the proxy` and its `To fix:` line names both ways out: ask the proxy provider to allow the server, or set `PROXY_MEDIA = False`. With it off, the image server sees this machine's IP address while every other Instagram request still uses the proxy. It also keeps large downloads off a proxy that bills by traffic.
 
 A monitoring run stops when the proxy settings cannot work. `--doctor`, `--setup`, `--exposure`, `--clear-breaker`, `--analyze-follows` and the secret commands report the problem instead and continue with the proxy switched off, so you can use them to correct it. Because `PROXY_URL` is private and removed from messages that repeat it, the report describes what is wrong with the value rather than printing it.
 
@@ -617,6 +620,7 @@ PROXY_ENABLED = True
 PROXY_URL = "http://user:pass@host:port"
 PROXY_CERT_PATH = ""
 PROXY_WEBHOOKS = False
+PROXY_MEDIA = True
 IP_ADDRESS_URL = [
     "https://checkip.amazonaws.com",
     "https://api.ipify.org?format=json",
@@ -636,7 +640,7 @@ The HTTP backend is the library used to send requests to Instagram. Choose one o
 - `curl_cffi` (default): sends requests via [curl_cffi](https://github.com/lexiforest/curl_cffi), impersonating a real browser's TLS (JA3/JA4) and HTTP/2 fingerprint. This avoids fingerprint-based blocks where Instagram returns a spurious `HTTP 429` on the very first request even from a clean IP, a pattern most often seen on Linux builds (including Raspberry Pi OS) whose system TLS stack presents a fingerprint Instagram treats as automation.
 - `requests`: the stock `requests` / `urllib3` transport using the system TLS stack (the historical behavior).
 
-Both login modes use the selected backend. If `curl_cffi` is selected but not installed, the tool warns you and uses `requests` instead.
+Both login modes use the selected backend. If `curl_cffi` is selected but not installed, the tool warns you and uses `requests` instead. Instagram Monitor installs curl_cffi below 0.17, because 0.17 can fail to resolve Instagram's address on machines where the system lookup works. See [Connection Errors During Monitoring](troubleshooting.md#connection-problems).
 
 Select the backend with `HTTP_BACKEND` (or `--http-backend`) and choose which browser curl_cffi impersonates with `CURL_CFFI_IMPERSONATE` (or `--impersonate`):
 
@@ -800,7 +804,7 @@ The directory layout depends on the number of targets:
 
 Summary messages and errors that apply to the whole process are written to every active target log.
 
-Media downloads are limited to 100 MiB. Failed or invalid downloads leave any previously saved file intact.
+Media downloads are limited to 100 MiB. Failed or invalid downloads leave any previously saved file intact. A failed profile picture download names its cause, such as the HTTP status or a file error, and says when the answer came [through the proxy](#routing-traffic-through-a-proxy). A failure that lasts is reported once, then once an hour. `--debug` prints the cause for other media downloads.
 
 <a id="detection-of-changed-profile-pictures"></a>
 ## Detection of Changed Profile Pictures

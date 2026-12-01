@@ -1421,6 +1421,16 @@ class TestDoctorProxyRows:
         assert "proxy.example:8080" in rows[0].detail
         assert "secret" not in rows[0].detail and "user" not in rows[0].detail
 
+    # Verifies the report says whether media downloads use the proxy
+    @pytest.mark.parametrize("proxy_media, expected", [(True, "Media: through the proxy"), (False, "Media: downloaded directly")])
+    def test_an_enabled_proxy_names_the_media_route(self, im_module, monkeypatch, proxy_media, expected):
+        monkeypatch.setattr(im_module, "PROXY_ENABLED", True, raising=False)
+        monkeypatch.setattr(im_module, "PROXY_URL", "http://proxy.example:8080", raising=False)
+        monkeypatch.setattr(im_module, "PROXY_CERT_PATH", "", raising=False)
+        monkeypatch.setattr(im_module, "PROXY_MEDIA", proxy_media)
+
+        assert expected in im_module.doctor_proxy_checks()[0].detail
+
     # Verifies a run without a proxy still says so, since silence reads the same as not being checked
     def test_a_disabled_proxy_is_stated(self, im_module, monkeypatch):
         monkeypatch.setattr(im_module, "PROXY_ENABLED", False, raising=False)

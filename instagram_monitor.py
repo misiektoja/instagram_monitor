@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Author: Michal Szymanski <misiektoja-github@rm-rf.ninja>
-v4.2
+v4.2.1
 
 OSINT tool implementing real-time tracking of Instagram users activities and profile changes:
 https://github.com/misiektoja/instagram_monitor/
@@ -23,7 +23,7 @@ rich (optional - for terminal dashboard)
 # Defers annotation evaluation, since typing names are imported below the first annotated definition
 from __future__ import annotations
 
-VERSION = "4.2"
+VERSION = "4.2.1"
 
 # ---------------------------
 # CONFIGURATION SECTION START
@@ -456,6 +456,10 @@ VERIFY_SSL = True
 # Whether webhook requests should use the proxy
 PROXY_WEBHOOKS = False
 
+# Whether profile pictures, posts, reels and stories are downloaded through the proxy
+# Set to False for a proxy that refuses Instagram's image server, which then sees this machine's IP address
+PROXY_MEDIA = True
+
 # Optional desktop browser user agent
 #
 # When importing Firefox cookies this should match the Firefox user agent
@@ -876,6 +880,7 @@ PROXY_URL = ""
 PROXY_CERT_PATH = ""
 VERIFY_SSL = True
 PROXY_WEBHOOKS = False
+PROXY_MEDIA = True
 CONTAINER_FIREFOX_HOSTS = {
     "macos": ("macOS", '"${HOME}/Library/Application Support/Firefox/Profiles:/home/instagram/.mozilla/firefox:ro"'),
     "linux": ("Linux with a standard Firefox package", '"$HOME/.mozilla/firefox:/home/instagram/.mozilla/firefox:ro"'),
@@ -2294,7 +2299,7 @@ def instaloader_profile_query_variables(user_id) -> Dict[str, Any]:
 
 
 # Moves the session check and the own profile read off the query graphql/query refuses (instaloader PR #2795).
-# Skipped once Instaloader stops naming that query
+# An Instaloader that no longer names that query keeps its own check, run on a freshly read start page
 def _apply_instaloader_login_check_patch() -> None:
     try:
         from instaloader.instaloadercontext import InstaloaderContext
@@ -2330,8 +2335,17 @@ def _apply_instaloader_login_check_patch() -> None:
         return cls.from_id(context, int(context.user_id))
 
     original_test_login = getattr(InstaloaderContext, "test_login", None)
-    if original_test_login is not None and _instaloader_source_names(original_test_login, refused_query):
-        InstaloaderContext.test_login = _patched_test_login  # type: ignore[method-assign]
+    if original_test_login is not None and not getattr(original_test_login, "_reads_start_page", False):
+        # Runs Instaloader's own check without the tokens it kept, which say nothing about the session now
+        def _fresh_test_login(self):  # type: ignore[no-untyped-def]
+            cache = getattr(self, "_web_api_tokens_cache", None)
+            if isinstance(cache, dict):
+                cache.pop(self._session.cookies.get_dict().get("sessionid", ""), None)
+            return original_test_login(self)
+
+        check = _patched_test_login if _instaloader_source_names(original_test_login, refused_query) else _fresh_test_login
+        check._reads_start_page = True  # type: ignore[attr-defined]
+        InstaloaderContext.test_login = check  # type: ignore[method-assign]
     original_own_profile = getattr(Profile, "own_profile", None)
     if original_own_profile is not None and _instaloader_source_names(original_own_profile, refused_query):
         Profile.own_profile = classmethod(_patched_own_profile)  # type: ignore[assignment]
@@ -2540,6 +2554,29 @@ _CURL_CFFI_UNAVAILABLE_WARNED = False
 # Returns whether Instagram requests will actually go out through curl_cffi's browser impersonation
 def curl_cffi_backend_active(backend: Optional[str] = None) -> bool:
     return str(HTTP_BACKEND if backend is None else backend).strip().lower() == "curl_cffi" and _CURL_CFFI_AVAILABLE
+
+
+# First curl_cffi release that resolves host names with its bundled c-ares instead of the system resolver
+CURL_CFFI_OWN_RESOLVER_VERSION = (0, 17)
+
+# Last curl_cffi release that uses the system resolver, named as a workaround when c-ares cannot resolve
+CURL_CFFI_SYSTEM_RESOLVER_RELEASE = "0.16.3"
+
+
+# Returns the installed curl_cffi (major, minor) version, or None when it is missing or unreadable
+def installed_curl_cffi_version() -> Optional[Tuple[int, int]]:
+    try:
+        from importlib import metadata as importlib_metadata
+        found = re.match(r"(\d+)\.(\d+)", importlib_metadata.version("curl_cffi"))
+    except Exception:
+        return None
+    return (int(found.group(1)), int(found.group(2))) if found else None
+
+
+# Returns whether the active curl_cffi backend resolves host names itself, so a working ping proves nothing
+def curl_cffi_resolves_names_itself() -> bool:
+    version = installed_curl_cffi_version() if curl_cffi_backend_active() else None
+    return version is not None and version >= CURL_CFFI_OWN_RESOLVER_VERSION
 
 
 # Returns the same answer and warns once when curl_cffi was selected but cannot be used
@@ -3700,7 +3737,7 @@ def create_web_dashboard_app():
         global INSTA_CHECK_INTERVAL, RANDOM_SLEEP_DIFF_LOW, RANDOM_SLEEP_DIFF_HIGH
         global STATUS_NOTIFICATION, FOLLOWERS_NOTIFICATION, ERROR_NOTIFICATION, WEBHOOK_ENABLED, WEBHOOK_URL, WEBHOOK_PROVIDER
         global NTFY_ACCESS_TOKEN
-        global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_REFRESH_VERSION
+        global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_MEDIA, PROXY_REFRESH_VERSION
         global FOLLOWERS_CHURN_DETECTION, DEBUG_MODE, SESSION_USERNAME, VERBOSE_MODE
         global SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_SSL, SENDER_EMAIL, RECEIVER_EMAIL
         global SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS
@@ -3719,7 +3756,7 @@ def create_web_dashboard_app():
 
         boolean_keys = {
             'email_notifications', 'follower_notifications', 'error_notifications', 'webhook_enabled', 'webhook_status', 'webhook_followers', 'webhook_errors',
-            'proxy_enabled', 'proxy_webhooks', 'followers_churn', 'verbose_mode', 'debug_mode', 'be_human', 'skip_followers', 'skip_followings',
+            'proxy_enabled', 'proxy_webhooks', 'proxy_media', 'followers_churn', 'verbose_mode', 'debug_mode', 'be_human', 'skip_followers', 'skip_followings',
             'skip_follow_changes', 'skip_stories', 'skip_posts', 'get_more_post_details', 'fetch_reels', 'detect_collab_posts', 'profile_pic_changes', 'skip_session_login',
             'logging_enabled', 'check_posts_in_hours_range', 'hours_verbose', 'dashboard_show_check_seconds', 'time_format_12h', 'smtp_ssl'
         }
@@ -3885,6 +3922,7 @@ def create_web_dashboard_app():
         PROXY_URL = str(update_setting('proxy_url', PROXY_URL, str))
         PROXY_CERT_PATH = str(update_setting('proxy_cert', PROXY_CERT_PATH, str))
         PROXY_WEBHOOKS = bool(update_setting('proxy_webhooks', PROXY_WEBHOOKS, bool))
+        PROXY_MEDIA = bool(update_setting('proxy_media', PROXY_MEDIA, bool))
         requested_proxy_enabled = bool(update_setting('proxy_enabled', PROXY_ENABLED, bool))
         if requested_proxy_enabled and not (PROXY_URL and validate_proxy_url(PROXY_URL)):
             print_recovery_error("Proxy support stays off because PROXY_URL is missing or invalid", context="proxy")
@@ -3985,7 +4023,7 @@ def create_web_dashboard_app():
     def api_settings():  # type: ignore[return]
         global INSTA_CHECK_INTERVAL, RANDOM_SLEEP_DIFF_LOW, RANDOM_SLEEP_DIFF_HIGH
         global STATUS_NOTIFICATION, FOLLOWERS_NOTIFICATION, ERROR_NOTIFICATION, WEBHOOK_ENABLED, WEBHOOK_URL, WEBHOOK_PROVIDER
-        global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS
+        global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_MEDIA
         global FOLLOWERS_CHURN_DETECTION, DEBUG_MODE, SESSION_USERNAME, VERBOSE_MODE
         global SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_SSL, SENDER_EMAIL, RECEIVER_EMAIL
         global SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS
@@ -4018,6 +4056,7 @@ def create_web_dashboard_app():
                 'proxy_url_set': bool(PROXY_URL),
                 'proxy_cert': PROXY_CERT_PATH,
                 'proxy_webhooks': PROXY_WEBHOOKS,
+                'proxy_media': PROXY_MEDIA,
                 'followers_churn': FOLLOWERS_CHURN_DETECTION,
                 'verbose_mode': VERBOSE_MODE,
                 'debug_mode': DEBUG_MODE,
@@ -6165,8 +6204,13 @@ def colorize_help_text(text, epilog=None):
 # Parser that colours its own help and writes it past the output colouriser, which would repaint it
 class ColoredHelpParser(argparse.ArgumentParser):
     # Returns the help screen with the help palette already applied
-    def format_help(self) -> str:
-        return colorize_help_text(super().format_help(), self.epilog)
+    def format_help(self, formatter: Optional[argparse.HelpFormatter] = None) -> str:
+        # From Python 3.15 print_help passes the formatter it built for the output stream
+        if sys.version_info >= (3, 15):
+            text = super().format_help(formatter)
+        else:
+            text = super().format_help()
+        return colorize_help_text(text, self.epilog)
 
     # Writes one parser message straight to the terminal behind any colouring wrapper
     def _print_message(self, message, file=None) -> None:
@@ -7427,6 +7471,11 @@ def get_proxies():
     return {}
 
 
+# Returns the proxies for a media download, none when PROXY_MEDIA sends media directly
+def get_media_proxies():
+    return get_proxies() if PROXY_MEDIA else {}
+
+
 # Resolves an intentional operator-selected file path and requires it to name a regular file
 def resolve_existing_file_path(value, label) -> str:
     requested = str(value or "").strip()
@@ -7463,6 +7512,11 @@ def get_proxies_ssl():
     if PROXY_ENABLED and PROXY_CERT_PATH:
         return resolve_existing_file_path(PROXY_CERT_PATH, "proxy certificate")
     return True
+
+
+# Returns the requests verify argument for a media download, without the proxy certificate when media goes directly
+def get_media_proxies_ssl():
+    return get_proxies_ssl() if PROXY_MEDIA else VERIFY_SSL
 
 
 # Applies the current proxy and TLS verification settings to the instaloader bot's underlying requests session
@@ -8178,26 +8232,37 @@ def is_valid_downloaded_media(filename, content_type):
     return False
 
 
-# Downloads validated media to a bounded temporary file then atomically replaces the destination
-def save_pic_video(image_video_url, image_video_file_name, custom_mdate_ts=0):
+# Marks the reason of a media download the proxy answered or refused, which may not be the image server's answer
+MEDIA_THROUGH_PROXY = " through the proxy"
+
+
+# Downloads validated media to a bounded temporary file then atomically replaces the destination.
+# Returns None on success or the reason the download failed
+def download_media(image_video_url, image_video_file_name, custom_mdate_ts=0) -> Optional[str]:
     temporary_path = None
     image_video_response = None
     expected_bytes = None
+    url_parts = urlsplit(str(image_video_url))
     try:
         # Certificate verification follows VERIFY_SSL, which the local operator turns off only for an intercepting network
 
         # codeql[py/request-without-cert-validation]
-        image_video_response = req.get(image_video_url, headers={'User-Agent': USER_AGENT}, timeout=FUNCTION_TIMEOUT, stream=True, verify=get_proxies_ssl(), proxies=get_proxies())
+        image_video_response = req.get(image_video_url, headers={'User-Agent': USER_AGENT}, timeout=FUNCTION_TIMEOUT, stream=True, verify=get_media_proxies_ssl(), proxies=get_media_proxies())
         if image_video_response.status_code != 200:
-            return False
+            # A proxy that refuses a site answers with its own status in the server's place
+            through_proxy = MEDIA_THROUGH_PROXY if get_media_proxies() else ""
+            return f"{url_parts.hostname or 'the server'} answered HTTP {image_video_response.status_code}{through_proxy}"
+        too_large = f"the file is larger than {MEDIA_DOWNLOAD_MAX_BYTES // (1024 * 1024)} MiB"
         content_length = image_video_response.headers.get('content-length')
         if content_length:
             try:
                 expected_bytes = int(content_length)
-                if expected_bytes < 0 or expected_bytes > MEDIA_DOWNLOAD_MAX_BYTES:
-                    return False
             except (TypeError, ValueError):
-                return False
+                expected_bytes = -1
+            if expected_bytes < 0:
+                return f"the reply has an invalid content length ({content_length})"
+            if expected_bytes > MEDIA_DOWNLOAD_MAX_BYTES:
+                return too_large
         url_time = image_video_response.headers.get('last-modified')
         url_time_in_tz_ts = 0
         if url_time and not custom_mdate_ts:
@@ -8218,24 +8283,32 @@ def save_pic_video(image_video_url, image_video_file_name, custom_mdate_ts=0):
                     continue
                 downloaded_bytes += len(chunk)
                 if downloaded_bytes > MEDIA_DOWNLOAD_MAX_BYTES:
-                    return False
+                    return too_large
                 handle.write(chunk)
             handle.flush()
             os.fsync(handle.fileno())
         content_encoding = str(image_video_response.headers.get('content-encoding') or '').strip().lower()
         if expected_bytes is not None and content_encoding in ('', 'identity') and downloaded_bytes != expected_bytes:
-            return False
-        if not is_valid_downloaded_media(temporary_path, image_video_response.headers.get('content-type')):
-            return False
+            return f"the download stopped after {downloaded_bytes} of {expected_bytes} bytes"
+        content_type = image_video_response.headers.get('content-type')
+        if not is_valid_downloaded_media(temporary_path, content_type):
+            return f"the reply is not an image or video (content type {content_type or 'missing'})"
         os.replace(temporary_path, destination)
         temporary_path = None
         if url_time_in_tz_ts and not custom_mdate_ts:
             os.utime(destination, (url_time_in_tz_ts, url_time_in_tz_ts))
         elif custom_mdate_ts:
             os.utime(destination, (custom_mdate_ts, custom_mdate_ts))
-        return True
-    except Exception:
-        return False
+        return None
+    except Exception as error:
+        # A requests error quotes the URL path and the CDN's signed query, which is long and of no use to the reader
+        reason = format_error_message(error)
+        reason = reason.replace(f"?{url_parts.query}", "") if url_parts.query else reason
+        if isinstance(error, req.exceptions.ProxyError):
+            # A proxy that refuses the tunnel raises instead of answering with a status
+            refusal = re.search(r"Tunnel connection failed: [^'\")]+", reason)
+            return f"{url_parts.hostname or 'the server'} could not be reached{MEDIA_THROUGH_PROXY} ({refusal.group(0) if refusal else reason})"
+        return reason
     finally:
         if image_video_response is not None:
             try:
@@ -8247,6 +8320,14 @@ def save_pic_video(image_video_url, image_video_file_name, custom_mdate_ts=0):
                 os.remove(temporary_path)
             except OSError:
                 pass
+
+
+# Downloads validated media and reports whether it was saved, printing the failure reason in debug mode
+def save_pic_video(image_video_url, image_video_file_name, custom_mdate_ts=0) -> bool:
+    reason = download_media(image_video_url, image_video_file_name, custom_mdate_ts)
+    if reason is not None:
+        debug_print("Media download", file=os.path.basename(str(image_video_file_name)), outcome="failed", error=reason)
+    return reason is None
 
 
 # Displays one saved image in the terminal through the configured imgcat binary, with optional spacing around it
@@ -8316,6 +8397,35 @@ def profile_picture_resized(previous_file, current_file) -> bool:
     return previous is not None and current is not None and previous != current
 
 
+# Failed profile picture downloads already reported, per user as (cause, time reported), so a lasting one is not
+# repeated at every check
+PROFILE_PICTURE_FAILURES: Dict[str, Tuple[str, float]] = {}
+
+
+# Returns the advice for a failed profile picture download, pointing at the proxy when it carried the request
+def profile_picture_failure_advice(summary: str, download_error: str) -> RecoveryAdvice:
+    if MEDIA_THROUGH_PROXY in download_error:
+        fix = ("The proxy may refuse Instagram's image server. Ask the proxy provider to allow cdninstagram.com, or save PROXY_MEDIA = False in the configuration file "
+               "or include --no-proxy-media on each run to download media without the proxy. Instagram's image server then sees this machine's IP address")
+        return make_recovery_advice("proxy.refused", summary, recovery_fix_with_guide(fix, PROXY_GUIDE_URL), True)
+    # Not classified by its text, since a CDN status or file error says nothing about the session or the IP
+    return make_recovery_advice("unknown", summary, "Open an issue with this output if the failure continues", True)
+
+
+# Prints a failed profile picture download when its cause is new for the user or the hourly reminder is due.
+# Returns whether it printed, so the caller closes the block only then
+def report_profile_picture_failure(user: str, summary: str, download_error: str) -> bool:
+    # The image server's host name changes between checks, which is not a new cause
+    cause = re.sub(r"^\S+ (?=(?:answered HTTP|could not be reached) )", "", download_error)
+    reported = PROFILE_PICTURE_FAILURES.get(user)
+    if reported is not None and reported[0] == cause and time.monotonic() - reported[1] < OUTAGE_REMINDER_SECONDS:
+        debug_print("Profile picture", user=user, outcome="download failed", error=download_error)
+        return False
+    PROFILE_PICTURE_FAILURES[user] = (cause, time.monotonic())
+    print_recovery_advice(profile_picture_failure_advice(f"{summary}: {download_error}", download_error))
+    return True
+
+
 # Detects changed Instagram profile pictures
 def detect_changed_profile_picture(user, profile_image_url, profile_pic_file, profile_pic_file_tmp, profile_pic_file_old, profile_pic_file_empty, csv_file_name, r_sleep_time, send_email_notification, func_ver):
 
@@ -8329,7 +8439,10 @@ def detect_changed_profile_picture(user, profile_image_url, profile_pic_file, pr
 
     # Profile pic does not exist in the filesystem
     if not os.path.isfile(profile_pic_file):
-        if save_pic_video(profile_image_url, profile_pic_file):
+        download_error = download_media(profile_image_url, profile_pic_file)
+        reported = True
+        if download_error is None:
+            PROFILE_PICTURE_FAILURES.pop(user, None)
             profile_pic_mdate_dt = datetime.fromtimestamp(int(os.path.getmtime(profile_pic_file)), local_timezone())
 
             if profile_pic_file_empty and os.path.isfile(profile_pic_file_empty):
@@ -8361,11 +8474,12 @@ def detect_changed_profile_picture(user, profile_image_url, profile_pic_file, pr
             except Exception as e:
                 print_recovery_error(e, context="file_write", summary=f"Could not write the CSV entry to '{csv_file_name}': {e}")
         else:
-            print(f"* Error saving profile picture !{new_line}")
+            reported = report_profile_picture_failure(user, "Error saving profile picture", download_error)
 
         if func_ver == 2:
-            print(f"\nCheck interval:\t\t\t\t{check_window_text()}")
-            print_cur_ts()
+            if reported:
+                print(f"\nCheck interval:\t\t\t\t{check_window_text()}")
+                print_cur_ts()
         else:
             print_cur_ts(newline=True)
 
@@ -8378,7 +8492,9 @@ def detect_changed_profile_picture(user, profile_image_url, profile_pic_file, pr
         m_body_html_pic_saved_text = ""
         profile_pic_mdate_dt = datetime.fromtimestamp(int(os.path.getmtime(profile_pic_file)), local_timezone())
         profile_pic_mdate = get_short_date_from_ts(profile_pic_mdate_dt, True)
-        if save_pic_video(profile_image_url, profile_pic_file_tmp):
+        download_error = download_media(profile_image_url, profile_pic_file_tmp)
+        if download_error is None:
+            PROFILE_PICTURE_FAILURES.pop(user, None)
             profile_pic_tmp_mdate_dt = datetime.fromtimestamp(int(os.path.getmtime(profile_pic_file_tmp)), local_timezone())
             if profile_pic_file_empty and os.path.isfile(profile_pic_file_empty):
                 debug_print("Comparing current profile picture with empty template...")
@@ -8500,11 +8616,9 @@ def detect_changed_profile_picture(user, profile_image_url, profile_pic_file, pr
                         os.remove(profile_pic_file_tmp)
                     except Exception:
                         pass
-        else:
-            print_recovery_error("Error while checking if the profile picture has changed !")
-            if func_ver == 2:
-                print(f"\nCheck interval:\t\t\t\t{check_window_text()}")
-                print_cur_ts()
+        elif report_profile_picture_failure(user, "Error while checking if the profile picture has changed", download_error) and func_ver == 2:
+            print(f"\nCheck interval:\t\t\t\t{check_window_text()}")
+            print_cur_ts()
         if func_ver == 1:
             print_cur_ts(newline=True)
 
@@ -8793,12 +8907,17 @@ def _anonymous_profile_info(bot: instaloader.Instaloader, username: str) -> Dict
     if target is None:
         status = 404
         if not ANONYMOUS_PROFILE_LOOKUP_GONE:
+            # Asked once, since Instaloader would repeat a refusal that answers the same every time
+            attempts = ctx.max_connection_attempts
+            ctx.max_connection_attempts = 1
             try:
                 return ctx.get_iphone_json(path, {})
             except instaloader.exceptions.QueryReturnedBadRequestException:
                 status = 400
             except instaloader.exceptions.QueryReturnedNotFoundException:
                 pass
+            finally:
+                ctx.max_connection_attempts = attempts
         target = {"data": None, "fetched_at": 0.0, "page_retry_at": 0.0, "page_only": False}
         targets[username] = target
         _announce_public_web_fallback(username, status)
@@ -11043,6 +11162,7 @@ def generate_config_dashboard(target_data, config_data):
         ("Webhook Errors", str(config_data.get('webhook_errors', '-'))),
         ("Proxy for Instagram", str(config_data.get('proxy_enabled', '-'))),
         ("Proxy for Webhooks", str(config_data.get('proxy_webhooks', '-'))),
+        ("Proxy for Media", str(config_data.get('proxy_media', '-'))),
         ("Proxy URL", str(config_data.get('proxy_url', '-'))[:50]),
         ("Proxy Certificate", str(config_data.get('proxy_cert', '-'))),
     ]
@@ -11899,6 +12019,7 @@ def get_dashboard_config_data(final_log_path=None, imgcat_exe=None, profile_pic_
         'proxy_url': 'Configured' if PROXY_URL else '',
         'proxy_cert': PROXY_CERT_PATH,
         'proxy_webhooks': PROXY_WEBHOOKS,
+        'proxy_media': PROXY_MEDIA,
         'email_notifications': STATUS_NOTIFICATION,
         'follower_notifications': FOLLOWERS_NOTIFICATION,
         'error_notifications': ERROR_NOTIFICATION
@@ -12055,7 +12176,7 @@ RECOVERY_CODES = frozenset({
     "config.missing", "config.invalid", "config.insecure", "config.impersonate_unsupported",
     "dependency.missing",
     "secret.missing",
-    "proxy.unresolved",
+    "proxy.unresolved", "proxy.refused",
     "network.dns", "network.unavailable", "network.browser_certificate",
     "smtp.invalid", "smtp.authentication", "smtp.connection",
     "webhook.invalid", "webhook.rejected", "webhook.rate_limited", "webhook.connection",
@@ -12215,6 +12336,15 @@ def unknown_failure_fix():
     return "Open an issue with this output if the failure continues" if DEBUG_MODE else "Re-run with --debug to see the technical cause"
 
 
+# Returns the fix when Instagram's address could not be resolved
+def dns_failure_fix() -> str:
+    fix = "The tool cannot resolve Instagram's address, so this is a DNS problem rather than an Instagram block. Check that the machine has working DNS (try 'ping www.instagram.com') and if you use a VPN or proxy make sure it is up and allowed to resolve names"
+    if curl_cffi_resolves_names_itself():
+        fix += (f". curl_cffi 0.17 and later resolves names without the system resolver, so if ping works, install curl_cffi {CURL_CFFI_SYSTEM_RESOLVER_RELEASE} "
+                f"('{pip_install_command(f'curl_cffi=={CURL_CFFI_SYSTEM_RESOLVER_RELEASE}')}'), save HTTP_BACKEND = \"requests\" in the configuration file or include --http-backend requests on each run")
+    return fix + ". Monitoring resumes on its own once DNS works again"
+
+
 # Classifies one failure into code-carrying advice, so every surface explains the same problem the same way
 def classify_recovery_error(error: Any = None, context: str = "runtime", detail: str = "", is_logged_in: Optional[bool] = None) -> RecoveryAdvice:
     if isinstance(error, RecoveryError):
@@ -12349,7 +12479,7 @@ def classify_error_parts(error_msg: str, is_logged_in: bool = False) -> Tuple[st
 
     # DNS failures are resolver-side, so they need their own fix before the generic network branch swallows them
     if any(t in m for t in FAILURE_TERMS['dns_failure']):
-        return "network.dns", "Instagram's address could not be resolved", "Your machine cannot resolve Instagram's address, so this is a DNS problem rather than an Instagram block. Check that the machine has working DNS (try 'ping www.instagram.com') and if you use a VPN or proxy make sure it is up and allowed to resolve names. Monitoring resumes on its own once DNS works again", CONNECTION_GUIDE_URL, True
+        return "network.dns", "Instagram's address could not be resolved", dns_failure_fix(), CONNECTION_GUIDE_URL, True
 
     if "net::err_cert_" in m or "net::err_proxy_certificate_invalid" in m:
         return "network.browser_certificate", "The browser rejected a TLS certificate", "Check the certificate validity, hostname and system clock. If your proxy intercepts TLS, trust its CA in the browser's certificate store and restart the monitor. PROXY_CERT_PATH applies to HTTP clients and does not add browser trust", BROWSER_FOLLOW_LIST_GUIDE_URL, False
@@ -14741,6 +14871,59 @@ class _MonitorRestart:
     manual_recheck: bool
 
 
+# Seconds a start that failed on the network waits before it is tried again, doubled per failed start up to the cap
+STARTUP_RETRY_SECONDS = 60
+STARTUP_RETRY_MAX_SECONDS = 900
+
+# Recovery codes of the failures a start is tried again for, since they pass without a change to the tool
+STARTUP_RETRY_CODES = frozenset({"network.dns", "network.unavailable"})
+
+# Failed starts per target since its last completed first load
+STARTUP_RETRIES: Dict[str, int] = {}
+
+
+# Returns the wait after the given number of failed starts
+def startup_backoff(failed: int) -> int:
+    return min(STARTUP_RETRY_SECONDS * 2 ** min(failed, 8), STARTUP_RETRY_MAX_SECONDS)
+
+
+# Waits until the startup connectivity check passes, since a device can start before its network is up
+def wait_for_connectivity() -> None:
+    # The first failed check prints its cause, later ones only that the wait goes on
+    connected = check_internet()
+    failed = 0
+    while not connected:
+        delay = startup_backoff(failed)
+        print(f"\n* Checking again in {display_time(delay)}" if failed == 0 else f"* Still no connectivity, checking again in {display_time(delay)}")
+        failed += 1
+        interruptible_sleep(delay)
+        connected = check_internet(quiet=True)
+    if failed:
+        print("* Connectivity is back\n")
+
+
+# Counts a start that failed on the network and returns the seconds until it is tried again, None for any other failure
+def startup_retry_delay(user: str, error_msg: str) -> Optional[int]:
+    if classify_recovery_error(error_msg).code not in STARTUP_RETRY_CODES:
+        return None
+    failed = STARTUP_RETRIES.get(user, 0)
+    STARTUP_RETRIES[user] = failed + 1
+    return startup_backoff(failed)
+
+
+# Returns the note a failed start adds to its error line when it will be tried again
+def startup_retry_note(delay: Optional[int]) -> str:
+    return f" (retrying in {display_time(delay)})" if delay is not None else ""
+
+
+# Waits out the delay of a failed start and returns the restart that tries it again, or None when stopped meanwhile
+def retry_startup(user: str, delay: int, csv_file_name, manual_recheck, stop_event) -> Optional[_MonitorRestart]:
+    update_ui_data(targets={user: {'status': f"Retrying in {display_time(delay)}"}})
+    if interruptible_sleep(delay, stop_event):
+        return None
+    return _MonitorRestart(csv_file_name, manual_recheck)
+
+
 # Monitors activity of the specified Instagram user, starting a fresh pass whenever live settings change
 def instagram_monitor_user(user, csv_file_name, skip_session, skip_followers, skip_followings, skip_getting_story_details, skip_getting_posts_details, get_more_post_details, wait_for_prev_user=None, signal_loading_complete=None, stop_event=None, user_root_path=None, manual_recheck=False, skip_follow_changes=False):
     # A settings or session change rebuilds the monitoring context. Looping keeps the stack flat
@@ -14858,10 +15041,13 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
 
             except Exception as e:
                 error_msg = format_error_message(e)
-                print(f"* Session error for {user}: {error_msg}")
+                retry_in = startup_retry_delay(user, error_msg)
+                print(f"* Session error for {user}: {error_msg}{startup_retry_note(retry_in)}")
                 print_fix_hint(error_msg)
                 print_cur_ts(newline=True)
                 log_activity(f"Session error: {error_msg}", user=user)
+                if retry_in is not None:
+                    return retry_startup(user, retry_in, csv_file_name, manual_recheck, stop_event)
 
                 if WEB_DASHBOARD_ENABLED:
                     update_ui_data(targets={user: {'status': 'Paused: Session re-login required'}})
@@ -15039,13 +15225,16 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
     except Exception as e:
         _thread_local.in_partial_line = False
         error_msg = format_error_message(e)
-        print(f"* Error: {error_msg}")
+        retry_in = startup_retry_delay(user, error_msg)
+        print(f"* Error: {error_msg}{startup_retry_note(retry_in)}")
         # Detect a flagged session/IP up front so the specific flagged guidance below replaces the generic fix hint
         session_flagged = note_authenticated_failure(error_msg, user, bot)
         if not session_flagged:
             print_fix_hint(error_msg)
         print_cur_ts(newline=True)
         log_activity(f"Error: {error_msg}", user=user)
+        if retry_in is not None and not session_flagged:
+            return retry_startup(user, retry_in, csv_file_name, manual_recheck, stop_event)
 
         # Handle session recovery for automated checks/challenge errors
         if session_flagged:
@@ -15229,8 +15418,11 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
             close_pbar()
             error_msg = format_error_message(e)
             note_instagram_failure(error_msg, user, bot)
-            print(f"* Error while getting followers: {error_msg}")
+            retry_in = startup_retry_delay(user, error_msg)
+            print(f"* Error while getting followers: {error_msg}{startup_retry_note(retry_in)}")
             print_fix_hint(error_msg)
+            if retry_in is not None:
+                return retry_startup(user, retry_in, csv_file_name, manual_recheck, stop_event)
             update_ui_data(targets={user: {'status': 'Error: ' + error_msg}})
             if threading.current_thread() is threading.main_thread():
                 sys.exit(1)
@@ -15370,8 +15562,11 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
             close_pbar()
             error_msg = format_error_message(e)
             note_instagram_failure(error_msg, user, bot)
-            print(f"* Error while getting followings: {error_msg}")
+            retry_in = startup_retry_delay(user, error_msg)
+            print(f"* Error while getting followings: {error_msg}{startup_retry_note(retry_in)}")
             print_fix_hint(error_msg)
+            if retry_in is not None:
+                return retry_startup(user, retry_in, csv_file_name, manual_recheck, stop_event)
             update_ui_data(targets={user: {'status': 'Error: ' + error_msg}})
             if threading.current_thread() is threading.main_thread():
                 sys.exit(1)
@@ -15928,6 +16123,9 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
 
     alive_since = int(time.time())
     mark_monitoring_started()
+
+    # The first load completed, so a later failed start waits the short delay again
+    STARTUP_RETRIES.pop(user, None)
 
     # Primary loop
     consecutive_main_errors = 0
@@ -17389,7 +17587,7 @@ def doctor_monitoring_overrides(args):
                 parts.append(f"{option}={value}")
             else:
                 parts.extend((option, str(value)))
-    switches = (("status_notification", "--notify-status", True), ("followers_notification", "--notify-followers", True), ("error_notification", "--no-error-notify", False), ("webhook_enabled", "--webhook", True), ("no_webhook", "--no-webhook", True), ("webhook_status", "--webhook-status", True), ("webhook_followers", "--webhook-followers", True), ("webhook_errors", "--webhook-errors", True), ("skip_session", "--skip-session", True), ("skip_followers", "--skip-followers", True), ("skip_followings", "--skip-followings", True), ("followers_churn", "--followers-churn", True), ("skip_follow_changes", "--skip-follow-changes", True), ("skip_getting_story_details", "--skip-story-details", True), ("skip_getting_posts_details", "--skip-post-details", True), ("get_more_post_details", "--more-post-details", True), ("be_human", "--be-human", True), ("enable_jitter", "--enable-jitter", True), ("proxy_enabled", "--enable-proxy", True), ("proxy_webhooks", "--enable-proxy-webhooks", True), ("dashboard", "--dashboard", True), ("disable_dashboard", "--no-dashboard", True), ("web_dashboard", "--web-dashboard", True), ("no_web_dashboard", "--no-web-dashboard", True), ("do_not_detect_changed_profile_pic", "--no-profile-pic-detect", False), ("fetch_reels", "--fetch-reels", True), ("fetch_reels", "--no-fetch-reels", False), ("detect_collab_posts", "--no-detect-collab-posts", False), ("disable_logging", "--disable-logging", True), ("no_color", "--no-color", True), ("verbose_mode", "--verbose", True), ("debug_mode", "--debug", True))
+    switches = (("status_notification", "--notify-status", True), ("followers_notification", "--notify-followers", True), ("error_notification", "--no-error-notify", False), ("webhook_enabled", "--webhook", True), ("no_webhook", "--no-webhook", True), ("webhook_status", "--webhook-status", True), ("webhook_followers", "--webhook-followers", True), ("webhook_errors", "--webhook-errors", True), ("skip_session", "--skip-session", True), ("skip_followers", "--skip-followers", True), ("skip_followings", "--skip-followings", True), ("followers_churn", "--followers-churn", True), ("skip_follow_changes", "--skip-follow-changes", True), ("skip_getting_story_details", "--skip-story-details", True), ("skip_getting_posts_details", "--skip-post-details", True), ("get_more_post_details", "--more-post-details", True), ("be_human", "--be-human", True), ("enable_jitter", "--enable-jitter", True), ("proxy_enabled", "--enable-proxy", True), ("proxy_webhooks", "--enable-proxy-webhooks", True), ("proxy_media", "--no-proxy-media", False), ("dashboard", "--dashboard", True), ("disable_dashboard", "--no-dashboard", True), ("web_dashboard", "--web-dashboard", True), ("no_web_dashboard", "--no-web-dashboard", True), ("do_not_detect_changed_profile_pic", "--no-profile-pic-detect", False), ("fetch_reels", "--fetch-reels", True), ("fetch_reels", "--no-fetch-reels", False), ("detect_collab_posts", "--no-detect-collab-posts", False), ("disable_logging", "--disable-logging", True), ("no_color", "--no-color", True), ("verbose_mode", "--verbose", True), ("debug_mode", "--debug", True))
     for name, option, selected in switches:
         if getattr(args, name, None) is selected:
             parts.append(option)
@@ -19592,7 +19790,7 @@ def doctor_proxy_checks() -> List[DoctorCheck]:
         return [make_doctor_check("Configuration", "FAIL", detail, "", make_recovery_advice("config.invalid", detail, recovery_fix_with_guide(fix, PROXY_GUIDE_URL), False)) for detail, fix in problems]
     if not PROXY_ENABLED:
         return [make_doctor_check("Configuration", "PASS", "Proxy is disabled", "Instagram requests leave this machine directly")]
-    detail = f"Destination: {proxy_destination_display()}. Webhooks: {'through the proxy' if PROXY_WEBHOOKS else 'sent directly'}"
+    detail = f"Destination: {proxy_destination_display()}. Webhooks: {'through the proxy' if PROXY_WEBHOOKS else 'sent directly'}. Media: {'through the proxy' if PROXY_MEDIA else 'downloaded directly'}"
     if PROXY_CERT_PATH:
         detail += f". Certificate: {PROXY_CERT_PATH}"
     return [make_doctor_check("Configuration", "PASS", "Instagram requests go through a proxy", detail)]
@@ -20084,7 +20282,7 @@ def run_main():
     global CLI_CONFIG_PATH, CONFIG_DISCOVERY_DISABLED, CONFIG_DISCOVERED_IN_CWD, DOTENV_FILE, LOCAL_TIMEZONE, LIVENESS_REMINDER_SECONDS, SESSION_USERNAME, SESSION_PASSWORD, CSV_FILE, DISABLE_LOGGING, INSTA_LOGFILE, OUTPUT_DIR, STATUS_NOTIFICATION, FOLLOWERS_NOTIFICATION, ERROR_NOTIFICATION, INSTA_CHECK_INTERVAL, DETECT_CHANGED_PROFILE_PIC, RANDOM_SLEEP_DIFF_LOW, RANDOM_SLEEP_DIFF_HIGH, imgcat_exe, SKIP_SESSION, SKIP_FOLLOWERS, SKIP_FOLLOWINGS, SKIP_FOLLOW_CHANGES, SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS, SMTP_PASSWORD, stdout_bck, PROFILE_PIC_FILE_EMPTY, USER_AGENT, USER_AGENT_MOBILE, HTTP_BACKEND, CURL_CFFI_IMPERSONATE, FOLLOW_LIST_SOURCE, IDENTITY_BUDGET_PER_DAY, CIRCUIT_BREAKER, BE_HUMAN, ENABLE_JITTER, START_TIME_SCRIPT
     global DEBUG_MODE, VERBOSE_MODE, HOURS_VERBOSE, DASHBOARD_MODE, DASHBOARD_ENABLED, WEB_DASHBOARD_ENABLED, FOLLOWERS_CHURN_DETECTION, WEBHOOK_ENABLED, WEBHOOK_URL, WEBHOOK_PROVIDER, WEBHOOK_STATUS_NOTIFICATION, WEBHOOK_FOLLOWERS_NOTIFICATION, WEBHOOK_ERROR_NOTIFICATION, DASHBOARD_CONSOLE, DASHBOARD_DATA, FOLLOWERS_CHURN_AUTODISABLED, FOLLOWERS_CHURN_AUTODISABLED_REASON
     global WEB_DASHBOARD_HOST, WEB_DASHBOARD_PORT, WEB_DASHBOARD_TEMPLATE_DIR, mode_of_the_tool, DOWNLOAD_THUMBNAILS, THUMBNAILS_FORCED_BY_WEB, COLORED_OUTPUT, COLOR_THEME, TIME_FORMAT_12H, TRUNCATE_CHARS
-    global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, ADVANCED_FOLLOWER_FETCH, ADVANCED_FOLLOWEE_FETCH
+    global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_MEDIA, ADVANCED_FOLLOWER_FETCH, ADVANCED_FOLLOWEE_FETCH
     global SECRET_SOURCES, EXPORTED_SECRET_KEYS
 
     if "--generate-config" in sys.argv and not any(flag in sys.argv for flag in SECRET_ACTION_FLAGS):
@@ -20568,6 +20766,13 @@ def run_main():
         default=None,
         help="Enable use of proxy for webhook POST requests"
     )
+    session_opts.add_argument(
+        "--no-proxy-media",
+        dest="proxy_media",
+        action="store_false",
+        default=None,
+        help="Download profile pictures, posts, reels and stories without the proxy"
+    )
 
     # Features & output
     term_opts = parser.add_argument_group("Terminal dashboard")
@@ -20970,6 +21175,9 @@ def run_main():
     if args.proxy_webhooks is True:
         PROXY_WEBHOOKS = True
 
+    if args.proxy_media is False:
+        PROXY_MEDIA = False
+
     PROXY_STARTUP_ERRORS[:] = proxy_configuration_problems()
     if PROXY_STARTUP_ERRORS:
         # Commands that correct a broken proxy report it and continue with the proxy off
@@ -21257,8 +21465,8 @@ def run_main():
         print_recovery_error(context="config", summary="Invalid settings: " + ". ".join(boolean_errors))
         sys.exit(1)
 
-    if not args.analyze_follows and not check_internet():
-        sys.exit(1)
+    if not args.analyze_follows:
+        wait_for_connectivity()
 
     # Offline follow analysis: read the saved lists, print the result and exit without network requests
     if getattr(args, "analyze_follows", False):
@@ -21553,6 +21761,7 @@ def run_main():
         summary_rows.append(StartupSummaryRow("  Proxy URL", str(mask_url_credentials(PROXY_URL))[:50], concise=True))
         summary_rows.append(StartupSummaryRow("  Proxy Certificate", PROXY_CERT_PATH or "-", concise=True))
         summary_rows.append(StartupSummaryRow("  Proxy for Webhooks", "Enabled" if PROXY_WEBHOOKS else "Disabled", concise=True))
+        summary_rows.append(StartupSummaryRow("  Proxy for Media", "Enabled" if PROXY_MEDIA else "Disabled", concise=True))
 
     summary_rows.extend(_startup_environment_rows(env_path))
 

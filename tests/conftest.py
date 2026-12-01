@@ -175,6 +175,10 @@ def deterministic_globals(monkeypatch, tmp_path):
     # A query one test saw refused must still be sent by the next
     im.GRAPHQL_QUERIES_REFUSED.clear()
     im.ANONYMOUS_PROFILE_LOOKUP_GONE = False
+    # A picture failure one test reported must be reported again in the next
+    im.PROFILE_PICTURE_FAILURES.clear()
+    # A start one test saw fail must not lengthen the wait in the next
+    im.STARTUP_RETRIES.clear()
     # Setup and the dashboard both write these, and the wizard snapshots the module to build its baseline
     monkeypatch.setattr(im, "SKIP_FOLLOWERS", False, raising=False)
     monkeypatch.setattr(im, "SKIP_FOLLOWINGS", False, raising=False)

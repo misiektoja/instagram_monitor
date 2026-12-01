@@ -1,6 +1,6 @@
 instaloader>=4.16
 requests
-curl_cffi
+curl_cffi<0.17
 python-dateutil
 pytz
 tzlocal

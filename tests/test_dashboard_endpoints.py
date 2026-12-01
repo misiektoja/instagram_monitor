@@ -77,6 +77,20 @@ class TestDashboardSettings:
         assert "private-hook" not in str(config)
         assert "secret" not in str(config)
 
+    # The media proxy switch is shown, reported and saved like the other proxy switches
+    def test_settings_round_trip_proxy_media(self, im_module, monkeypatch):
+        client = _dashboard_client(im_module, monkeypatch)
+        monkeypatch.setattr(im_module, "PROXY_MEDIA", True)
+        monkeypatch.setattr(im_module, "log_activity", lambda *args, **kwargs: None)
+        monkeypatch.setattr(im_module, "print_cur_ts", lambda *args, **kwargs: None)
+
+        assert 'id="proxy-media"' in client.get("/").get_data(as_text=True)
+        assert client.get("/api/settings").get_json()["proxy_media"] is True
+        assert im_module.get_dashboard_config_data()["proxy_media"] is True
+        response = client.post("/api/settings", json={"proxy_media": False})
+        assert response.status_code == 200
+        assert im_module.PROXY_MEDIA is False
+
     # Settings GET and POST expose and update the non-secret webhook provider
     def test_settings_round_trip_webhook_provider(self, im_module, monkeypatch):
         client = _dashboard_client(im_module, monkeypatch)
