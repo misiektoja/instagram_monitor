@@ -70,6 +70,8 @@ When a check fails, Instagram Monitor prints the error, a `To fix:` action and a
 
 `Instagram could not be reached` means a check got no answer from Instagram, and `Instagram's address could not be resolved` means the lookup of the name failed before any request was made. Both are retried on their own and the report names how long until the next check, so a short outage needs no action. A failure that lasts produces the hourly `Monitoring degraded` reminder and `Monitoring recovered` when it clears.
 
+A run that starts without a network waits for it as well. The connectivity check and the first load of the session, profile, followers and followings are tried again after 1 minute, then at doubling intervals up to 15 minutes. Other failures at the start, such as a missing user or an expired session, still end the run.
+
 Every other problem reads the same way: all print `* Error:` with what went wrong, a `To fix:` action and a `Guide:` link. A problem the run recovers from prints `* Warning:` with the same two lines under it.
 
 A failure the tool could not place still names an action: it asks you to re-run with `--debug` and links the page explaining the output modes.
@@ -82,9 +84,14 @@ A message naming `Could not resolve host` means the machine could not look up In
 ping www.instagram.com
 ```
 
-If that fails too, fix DNS first. When you use a VPN or a proxy, confirm it is running and allowed to resolve names. Monitoring recovers on its own once lookups succeed, so no action is needed inside Instagram Monitor.
+If that fails too, fix DNS first. When you use a VPN or a proxy, confirm it is running and allowed to resolve names. Monitoring recovers on its own once lookups succeed.
 
-Other connection errors point elsewhere. `Max retries exceeded` or a timeout usually means the connection dropped or a proxy is unreachable, see [routing traffic through a proxy](usage.md#routing-traffic-through-a-proxy). `429` or `Too Many Requests` means Instagram is rate-limiting you, see [keep the polling interval reasonable](anti-detection.md#keep-the-polling-interval-reasonable). On a run without a session, `Please wait a few minutes before you try again` means the limit is on your IP address, see [anonymous runs are rate limited](#anonymous-runs-are-rate-limited). A `429` on the very first request of a run is usually a blocked TLS fingerprint rather than a rate limit, see [use a browser transport fingerprint](anti-detection.md#use-a-browser-transport-fingerprint). A message about a redirect, a login or wrong credentials means the saved session expired, see [session import](configuration.md).
+If `ping` works but the error continues, the cause may be curl_cffi 0.17 or later. It looks up names with its own resolver instead of the system one, and that lookup can fail on machines where the system lookup works. Instagram Monitor requires curl_cffi below 0.17 for this reason, so installing or upgrading it with pip or `requirements.txt` puts a working version in place. When a newer curl_cffi is active anyway, the `To fix:` line names these workarounds:
+
+- install curl_cffi 0.16.3 into the environment that runs the tool, for example with `pip install curl_cffi==0.16.3`. This keeps the browser fingerprint
+- set `HTTP_BACKEND = "requests"` in the configuration file or add `--http-backend requests` to each run. This backend uses the system TLS stack instead of a browser fingerprint, see [HTTP transport backend](usage.md#http-transport-backend)
+
+Other connection errors point elsewhere. `Max retries exceeded` or a timeout usually means the connection dropped or a proxy is unreachable, see [routing traffic through a proxy](usage.md#routing-traffic-through-a-proxy). `429` or `Too Many Requests` means Instagram is rate-limiting you, see [keep the polling interval reasonable](anti-detection.md#keep-the-polling-interval-reasonable). On a run without a session, `Please wait a few minutes before you try again` means the limit is on your IP address, see [anonymous runs are rate limited](#anonymous-runs-are-rate-limited). A `429` on the very first request of a run is usually a blocked TLS fingerprint rather than a rate limit, see [use a browser transport fingerprint](anti-detection.md#use-a-browser-transport-fingerprint). A message about a redirect, a login or wrong credentials means the saved session expired, see [session import](configuration.md). A profile picture error naming `through the proxy` means the proxy may refuse Instagram's image server. `PROXY_MEDIA = False` downloads media without the proxy, see [routing traffic through a proxy](usage.md#routing-traffic-through-a-proxy).
 
 For the underlying transport detail behind any of these, add `--debug`. Normal output omits it because it names internal HTTP library errors rather than anything you can act on.
 
