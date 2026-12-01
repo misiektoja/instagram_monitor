@@ -2542,6 +2542,29 @@ def curl_cffi_backend_active(backend: Optional[str] = None) -> bool:
     return str(HTTP_BACKEND if backend is None else backend).strip().lower() == "curl_cffi" and _CURL_CFFI_AVAILABLE
 
 
+# First curl_cffi release that resolves host names with its bundled c-ares instead of the system resolver
+CURL_CFFI_OWN_RESOLVER_VERSION = (0, 17)
+
+# Last curl_cffi release that uses the system resolver, named as a workaround when c-ares cannot resolve
+CURL_CFFI_SYSTEM_RESOLVER_RELEASE = "0.16.3"
+
+
+# Returns the installed curl_cffi (major, minor) version, or None when it is missing or unreadable
+def installed_curl_cffi_version() -> Optional[Tuple[int, int]]:
+    try:
+        from importlib import metadata as importlib_metadata
+        found = re.match(r"(\d+)\.(\d+)", importlib_metadata.version("curl_cffi"))
+    except Exception:
+        return None
+    return (int(found.group(1)), int(found.group(2))) if found else None
+
+
+# Returns whether the active curl_cffi backend resolves host names itself, so a working ping proves nothing
+def curl_cffi_resolves_names_itself() -> bool:
+    version = installed_curl_cffi_version() if curl_cffi_backend_active() else None
+    return version is not None and version >= CURL_CFFI_OWN_RESOLVER_VERSION
+
+
 # Returns the same answer and warns once when curl_cffi was selected but cannot be used
 def _curl_cffi_backend_active() -> bool:
     global _CURL_CFFI_UNAVAILABLE_WARNED
@@ -12239,6 +12262,15 @@ def unknown_failure_fix():
     return "Open an issue with this output if the failure continues" if DEBUG_MODE else "Re-run with --debug to see the technical cause"
 
 
+# Returns the fix when Instagram's address could not be resolved
+def dns_failure_fix() -> str:
+    fix = "The tool cannot resolve Instagram's address, so this is a DNS problem rather than an Instagram block. Check that the machine has working DNS (try 'ping www.instagram.com') and if you use a VPN or proxy make sure it is up and allowed to resolve names"
+    if curl_cffi_resolves_names_itself():
+        fix += (f". curl_cffi 0.17 and later resolves names without the system resolver, so if ping works, install curl_cffi {CURL_CFFI_SYSTEM_RESOLVER_RELEASE} "
+                f"('{pip_install_command(f'curl_cffi=={CURL_CFFI_SYSTEM_RESOLVER_RELEASE}')}'), save HTTP_BACKEND = \"requests\" in the configuration file or include --http-backend requests on each run")
+    return fix + ". Monitoring resumes on its own once DNS works again"
+
+
 # Classifies one failure into code-carrying advice, so every surface explains the same problem the same way
 def classify_recovery_error(error: Any = None, context: str = "runtime", detail: str = "", is_logged_in: Optional[bool] = None) -> RecoveryAdvice:
     if isinstance(error, RecoveryError):
@@ -12373,7 +12405,7 @@ def classify_error_parts(error_msg: str, is_logged_in: bool = False) -> Tuple[st
 
     # DNS failures are resolver-side, so they need their own fix before the generic network branch swallows them
     if any(t in m for t in FAILURE_TERMS['dns_failure']):
-        return "network.dns", "Instagram's address could not be resolved", "Your machine cannot resolve Instagram's address, so this is a DNS problem rather than an Instagram block. Check that the machine has working DNS (try 'ping www.instagram.com') and if you use a VPN or proxy make sure it is up and allowed to resolve names. Monitoring resumes on its own once DNS works again", CONNECTION_GUIDE_URL, True
+        return "network.dns", "Instagram's address could not be resolved", dns_failure_fix(), CONNECTION_GUIDE_URL, True
 
     if "net::err_cert_" in m or "net::err_proxy_certificate_invalid" in m:
         return "network.browser_certificate", "The browser rejected a TLS certificate", "Check the certificate validity, hostname and system clock. If your proxy intercepts TLS, trust its CA in the browser's certificate store and restart the monitor. PROXY_CERT_PATH applies to HTTP clients and does not add browser trust", BROWSER_FOLLOW_LIST_GUIDE_URL, False
