@@ -14,7 +14,7 @@ requires-python = ">=3.10"
 dependencies = [
   "instaloader>=4.16",
   "requests>=2.0",
-  "curl_cffi>=0.7",
+  "curl_cffi>=0.7,<0.17",
   "python-dateutil>=2.8",
   "pytz>=2020.1",
   "tzlocal>=4.0",
