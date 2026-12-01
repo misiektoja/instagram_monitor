@@ -8223,6 +8223,10 @@ def is_valid_downloaded_media(filename, content_type):
     return False
 
 
+# Marks the reason of a media download the proxy answered or refused, which may not be the image server's answer
+MEDIA_THROUGH_PROXY = " through the proxy"
+
+
 # Downloads validated media to a bounded temporary file then atomically replaces the destination.
 # Returns None on success or the reason the download failed
 def download_media(image_video_url, image_video_file_name, custom_mdate_ts=0) -> Optional[str]:
@@ -8236,7 +8240,9 @@ def download_media(image_video_url, image_video_file_name, custom_mdate_ts=0) ->
         # codeql[py/request-without-cert-validation]
         image_video_response = req.get(image_video_url, headers={'User-Agent': USER_AGENT}, timeout=FUNCTION_TIMEOUT, stream=True, verify=get_media_proxies_ssl(), proxies=get_media_proxies())
         if image_video_response.status_code != 200:
-            return f"{url_parts.hostname or 'the server'} answered HTTP {image_video_response.status_code}"
+            # A proxy that refuses a site answers with its own status in the server's place
+            through_proxy = MEDIA_THROUGH_PROXY if get_media_proxies() else ""
+            return f"{url_parts.hostname or 'the server'} answered HTTP {image_video_response.status_code}{through_proxy}"
         too_large = f"the file is larger than {MEDIA_DOWNLOAD_MAX_BYTES // (1024 * 1024)} MiB"
         content_length = image_video_response.headers.get('content-length')
         if content_length:
@@ -8288,7 +8294,12 @@ def download_media(image_video_url, image_video_file_name, custom_mdate_ts=0) ->
     except Exception as error:
         # A requests error quotes the URL path and the CDN's signed query, which is long and of no use to the reader
         reason = format_error_message(error)
-        return reason.replace(f"?{url_parts.query}", "") if url_parts.query else reason
+        reason = reason.replace(f"?{url_parts.query}", "") if url_parts.query else reason
+        if isinstance(error, req.exceptions.ProxyError):
+            # A proxy that refuses the tunnel raises instead of answering with a status
+            refusal = re.search(r"Tunnel connection failed: [^'\")]+", reason)
+            return f"{url_parts.hostname or 'the server'} could not be reached{MEDIA_THROUGH_PROXY} ({refusal.group(0) if refusal else reason})"
+        return reason
     finally:
         if image_video_response is not None:
             try:
@@ -8377,6 +8388,35 @@ def profile_picture_resized(previous_file, current_file) -> bool:
     return previous is not None and current is not None and previous != current
 
 
+# Failed profile picture downloads already reported, per user as (cause, time reported), so a lasting one is not
+# repeated at every check
+PROFILE_PICTURE_FAILURES: Dict[str, Tuple[str, float]] = {}
+
+
+# Returns the advice for a failed profile picture download, pointing at the proxy when it carried the request
+def profile_picture_failure_advice(summary: str, download_error: str) -> RecoveryAdvice:
+    if MEDIA_THROUGH_PROXY in download_error:
+        fix = ("The proxy may refuse Instagram's image server. Ask the proxy provider to allow cdninstagram.com, or save PROXY_MEDIA = False in the configuration file "
+               "or include --no-proxy-media on each run to download media without the proxy. Instagram's image server then sees this machine's IP address")
+        return make_recovery_advice("proxy.refused", summary, recovery_fix_with_guide(fix, PROXY_GUIDE_URL), True)
+    # Not classified by its text, since a CDN status or file error says nothing about the session or the IP
+    return make_recovery_advice("unknown", summary, "Open an issue with this output if the failure continues", True)
+
+
+# Prints a failed profile picture download when its cause is new for the user or the hourly reminder is due.
+# Returns whether it printed, so the caller closes the block only then
+def report_profile_picture_failure(user: str, summary: str, download_error: str) -> bool:
+    # The image server's host name changes between checks, which is not a new cause
+    cause = re.sub(r"^\S+ (?=(?:answered HTTP|could not be reached) )", "", download_error)
+    reported = PROFILE_PICTURE_FAILURES.get(user)
+    if reported is not None and reported[0] == cause and time.monotonic() - reported[1] < OUTAGE_REMINDER_SECONDS:
+        debug_print("Profile picture", user=user, outcome="download failed", error=download_error)
+        return False
+    PROFILE_PICTURE_FAILURES[user] = (cause, time.monotonic())
+    print_recovery_advice(profile_picture_failure_advice(f"{summary}: {download_error}", download_error))
+    return True
+
+
 # Detects changed Instagram profile pictures
 def detect_changed_profile_picture(user, profile_image_url, profile_pic_file, profile_pic_file_tmp, profile_pic_file_old, profile_pic_file_empty, csv_file_name, r_sleep_time, send_email_notification, func_ver):
 
@@ -8391,7 +8431,9 @@ def detect_changed_profile_picture(user, profile_image_url, profile_pic_file, pr
     # Profile pic does not exist in the filesystem
     if not os.path.isfile(profile_pic_file):
         download_error = download_media(profile_image_url, profile_pic_file)
+        reported = True
         if download_error is None:
+            PROFILE_PICTURE_FAILURES.pop(user, None)
             profile_pic_mdate_dt = datetime.fromtimestamp(int(os.path.getmtime(profile_pic_file)), local_timezone())
 
             if profile_pic_file_empty and os.path.isfile(profile_pic_file_empty):
@@ -8423,11 +8465,12 @@ def detect_changed_profile_picture(user, profile_image_url, profile_pic_file, pr
             except Exception as e:
                 print_recovery_error(e, context="file_write", summary=f"Could not write the CSV entry to '{csv_file_name}': {e}")
         else:
-            print(f"* Error saving profile picture: {download_error}{new_line}")
+            reported = report_profile_picture_failure(user, "Error saving profile picture", download_error)
 
         if func_ver == 2:
-            print(f"\nCheck interval:\t\t\t\t{check_window_text()}")
-            print_cur_ts()
+            if reported:
+                print(f"\nCheck interval:\t\t\t\t{check_window_text()}")
+                print_cur_ts()
         else:
             print_cur_ts(newline=True)
 
@@ -8442,6 +8485,7 @@ def detect_changed_profile_picture(user, profile_image_url, profile_pic_file, pr
         profile_pic_mdate = get_short_date_from_ts(profile_pic_mdate_dt, True)
         download_error = download_media(profile_image_url, profile_pic_file_tmp)
         if download_error is None:
+            PROFILE_PICTURE_FAILURES.pop(user, None)
             profile_pic_tmp_mdate_dt = datetime.fromtimestamp(int(os.path.getmtime(profile_pic_file_tmp)), local_timezone())
             if profile_pic_file_empty and os.path.isfile(profile_pic_file_empty):
                 debug_print("Comparing current profile picture with empty template...")
@@ -8563,12 +8607,9 @@ def detect_changed_profile_picture(user, profile_image_url, profile_pic_file, pr
                         os.remove(profile_pic_file_tmp)
                     except Exception:
                         pass
-        else:
-            # Not classified by its text, since a CDN status or file error says nothing about the session or the IP
-            print_recovery_advice(make_recovery_advice("unknown", f"Error while checking if the profile picture has changed: {download_error}", "Open an issue with this output if the failure continues", True))
-            if func_ver == 2:
-                print(f"\nCheck interval:\t\t\t\t{check_window_text()}")
-                print_cur_ts()
+        elif report_profile_picture_failure(user, "Error while checking if the profile picture has changed", download_error) and func_ver == 2:
+            print(f"\nCheck interval:\t\t\t\t{check_window_text()}")
+            print_cur_ts()
         if func_ver == 1:
             print_cur_ts(newline=True)
 
@@ -12121,7 +12162,7 @@ RECOVERY_CODES = frozenset({
     "config.missing", "config.invalid", "config.insecure", "config.impersonate_unsupported",
     "dependency.missing",
     "secret.missing",
-    "proxy.unresolved",
+    "proxy.unresolved", "proxy.refused",
     "network.dns", "network.unavailable", "network.browser_certificate",
     "smtp.invalid", "smtp.authentication", "smtp.connection",
     "webhook.invalid", "webhook.rejected", "webhook.rate_limited", "webhook.connection",
