@@ -201,6 +201,27 @@ class TestDnsHint:
     def test_dns_hint_mentions_recovery_is_automatic(self, im_module):
         assert "resumes on its own" in im_module.error_fix_hint("ConnectionException: Could not resolve host: x")
 
+    # curl_cffi 0.17 resolves names itself, so a working ping does not rule it out
+    def test_dns_hint_names_the_curl_cffi_resolver_and_its_workarounds(self, im_module, monkeypatch):
+        monkeypatch.setattr(im_module, "HTTP_BACKEND", "curl_cffi")
+        monkeypatch.setattr(im_module, "_CURL_CFFI_AVAILABLE", True)
+        monkeypatch.setattr(im_module, "installed_curl_cffi_version", lambda: (0, 17))
+        hint = im_module.error_fix_hint("ConnectionException: Could not resolve host: i.instagram.com (Timeout while contacting DNS servers)")
+
+        assert "curl_cffi 0.17 and later" in hint
+        assert 'HTTP_BACKEND = "requests"' in hint
+        assert "--http-backend requests" in hint
+        assert im_module.pip_install_command("curl_cffi==0.16.3") in hint
+
+    # Older curl_cffi releases and the requests backend use the system resolver
+    @pytest.mark.parametrize("backend,version", [("curl_cffi", (0, 16)), ("requests", (0, 17))])
+    def test_dns_hint_leaves_out_the_curl_cffi_note_for_the_system_resolver(self, im_module, monkeypatch, backend, version):
+        monkeypatch.setattr(im_module, "HTTP_BACKEND", backend)
+        monkeypatch.setattr(im_module, "_CURL_CFFI_AVAILABLE", True)
+        monkeypatch.setattr(im_module, "installed_curl_cffi_version", lambda: version)
+
+        assert "curl_cffi" not in im_module.error_fix_hint("ConnectionException: Could not resolve host: i.instagram.com")
+
     def test_bad_request_does_not_map_to_session_hint(self, im_module):
         # A generic HTTP 400 does not prove that Instagram invalidated the account session
         hint = im_module.error_fix_hint("ConnectionException: 400 Bad Request")
@@ -555,7 +576,7 @@ class TestTheLoopFailurePaths:
         clock = [float(int(im_module.time.time()))]
         monkeypatch.setattr(im_module.time, "time", lambda: clock[0])
         # The loop re-reads these from the module every iteration, so the positional arguments alone do not hold
-        for name, value in (("INSTA_CHECK_INTERVAL", 1), ("RANDOM_SLEEP_DIFF_LOW", 0), ("RANDOM_SLEEP_DIFF_HIGH", 0), ("NEXT_OPERATION_DELAY", 0), ("WEB_DASHBOARD_ENABLED", False), ("SESSION_USERNAME", ""), ("SKIP_SESSION", True), ("SKIP_FOLLOWERS", True), ("SKIP_FOLLOWINGS", True), ("SKIP_FOLLOW_CHANGES", True), ("SKIP_GETTING_STORY_DETAILS", True), ("SKIP_GETTING_POSTS_DETAILS", posts_error is None), ("GET_MORE_POST_DETAILS", False), ("DETECT_COLLAB_POSTS", False), ("LIVENESS_REMINDER_SECONDS", liveness_seconds)):
+        for name, value in (("INSTA_CHECK_INTERVAL", 1), ("RANDOM_SLEEP_DIFF_LOW", 0), ("RANDOM_SLEEP_DIFF_HIGH", 0), ("NEXT_OPERATION_DELAY", 0), ("WEB_DASHBOARD_ENABLED", False), ("SESSION_USERNAME", ""), ("SKIP_SESSION", True), ("SKIP_FOLLOWERS", True), ("SKIP_FOLLOWINGS", True), ("SKIP_FOLLOW_CHANGES", True), ("SKIP_GETTING_STORY_DETAILS", True), ("SKIP_GETTING_POSTS_DETAILS", posts_error is None), ("GET_MORE_POST_DETAILS", False), ("DETECT_COLLAB_POSTS", False), ("DETECT_CHANGED_PROFILE_PIC", False), ("LIVENESS_REMINDER_SECONDS", liveness_seconds)):
             monkeypatch.setattr(im_module, name, value, raising=False)
         monkeypatch.setattr(im_module.OutageReporter, "failed", failed)
         monkeypatch.setattr(im_module, "notify_monitoring_error", alert)
@@ -637,6 +658,101 @@ class TestTheLoopFailurePaths:
 
 
 # Every failure the user can see is built from one closed set of codes, so a message stays testable and deduplicable
+class TestTheStartupFailurePath:
+    # Runs the first load of one target with a profile lookup that fails, recording every wait instead of sleeping
+    @staticmethod
+    def _start(im_module, monkeypatch, error, stop_event=None):
+        waits = []
+        bot = Mock()
+        bot.context.is_logged_in = False
+        for name, value in (("NEXT_OPERATION_DELAY", 0), ("WEB_DASHBOARD_ENABLED", False), ("SESSION_USERNAME", ""), ("SKIP_SESSION", True)):
+            monkeypatch.setattr(im_module, name, value, raising=False)
+        monkeypatch.setattr(im_module, "instaloader_client", lambda **kwargs: bot)
+        monkeypatch.setattr(im_module.time, "sleep", lambda seconds: None)
+
+        # Records the wait and reports whether the target was stopped meanwhile
+        def interruptible_sleep(seconds, event=None):
+            waits.append(seconds)
+            return bool(event and event.is_set())
+
+        # Fails the first profile load
+        def failing(bot, user):
+            raise error
+
+        monkeypatch.setattr(im_module, "interruptible_sleep", interruptible_sleep)
+        monkeypatch.setattr(im_module, "profile_from_username_resilient", failing)
+        return im_module._run_instagram_monitor_pass("target", "events.csv", True, True, True, True, True, False, stop_event=stop_event or threading.Event()), waits
+
+    # Returns the resolver timeout curl_cffi reports
+    @staticmethod
+    def _unresolvable(im_module):
+        return im_module.instaloader.exceptions.ConnectionException("Could not resolve host: i.instagram.com (Timeout while contacting DNS servers)")
+
+    # A network failure while the first profile loads waits and starts the pass again instead of ending the run
+    def test_a_startup_network_failure_waits_and_starts_again(self, im_module, monkeypatch, capsys):
+        outcome, waits = self._start(im_module, monkeypatch, self._unresolvable(im_module))
+        output = capsys.readouterr().out
+
+        assert isinstance(outcome, im_module._MonitorRestart) and outcome.csv_file_name == "events.csv"
+        assert waits == [im_module.STARTUP_RETRY_SECONDS]
+        assert "Could not resolve host: i.instagram.com (Timeout while contacting DNS servers) (retrying in 1 minute)" in output
+        assert "Monitoring resumes on its own once DNS works again" in output
+
+    # Each failed start waits twice as long, up to the cap
+    def test_the_wait_doubles_up_to_the_cap(self, im_module):
+        delays = [im_module.startup_retry_delay("target", "ConnectionException: Could not resolve host: i.instagram.com") for _ in range(6)]
+
+        assert delays == [60, 120, 240, 480, 900, 900]
+        assert im_module.startup_retry_delay("other", "ConnectionException: HTTPSConnectionPool max retries exceeded") == 60
+
+    # A target stopped during the wait does not start again
+    def test_a_stopped_target_does_not_start_again(self, im_module, monkeypatch):
+        stop_event = threading.Event()
+        stop_event.set()
+        outcome, waits = self._start(im_module, monkeypatch, self._unresolvable(im_module), stop_event)
+
+        assert outcome is None
+        assert waits == [im_module.STARTUP_RETRY_SECONDS]
+
+    # A failure that waiting cannot clear still ends the run
+    def test_another_startup_failure_still_ends_the_run(self, im_module, monkeypatch, capsys):
+        with pytest.raises(SystemExit):
+            self._start(im_module, monkeypatch, im_module.instaloader.exceptions.ProfileNotExistsException("Profile target does not exist"))
+
+        assert "retrying in" not in capsys.readouterr().out
+        assert "target" not in im_module.STARTUP_RETRIES
+
+    # The connectivity check before the first load waits for the network instead of ending the run
+    def test_the_connectivity_check_waits_for_the_network(self, im_module, monkeypatch, capsys):
+        answers = iter([False, False, True])
+        waits = []
+        monkeypatch.setattr(im_module, "check_internet", lambda **kwargs: next(answers))
+        monkeypatch.setattr(im_module, "interruptible_sleep", lambda seconds, event=None: waits.append(seconds))
+
+        im_module.wait_for_connectivity()
+        output = capsys.readouterr().out
+
+        assert waits == [60, 120]
+        assert "Checking again in 1 minute" in output
+        assert "Still no connectivity, checking again in 2 minutes" in output
+        assert "Connectivity is back" in output
+
+    # A network that is up starts the run without a word
+    def test_a_passing_connectivity_check_prints_nothing(self, im_module, monkeypatch, capsys):
+        monkeypatch.setattr(im_module, "check_internet", lambda: True)
+
+        im_module.wait_for_connectivity()
+
+        assert capsys.readouterr().out == ""
+
+    # A first load that completes clears the count, so a later failed start waits the short delay again
+    def test_a_completed_first_load_resets_the_wait(self, im_module, monkeypatch):
+        im_module.STARTUP_RETRIES["target"] = 4
+        TestTheLoopFailurePaths._drive(im_module, monkeypatch)
+
+        assert "target" not in im_module.STARTUP_RETRIES
+
+
 class TestRecoveryCodeSet:
     def test_recovery_codes_are_stable(self, im_module):
         assert im_module.RECOVERY_CODES == frozenset({
@@ -647,7 +763,7 @@ class TestRecoveryCodeSet:
             "config.missing", "config.invalid", "config.insecure", "config.impersonate_unsupported",
             "dependency.missing",
             "secret.missing",
-            "proxy.unresolved",
+            "proxy.unresolved", "proxy.refused",
             "network.dns", "network.unavailable", "network.browser_certificate",
             "smtp.invalid", "smtp.authentication", "smtp.connection",
             "webhook.invalid", "webhook.rejected", "webhook.rate_limited", "webhook.connection",

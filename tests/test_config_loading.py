@@ -202,6 +202,8 @@ class TestLoadConfigFile:
         monkeypatch.setattr(im_module, "find_config_file", lambda path=None: None)
         monkeypatch.setattr(im_module, "clear_screen", lambda *args, **kwargs: None)
         monkeypatch.setattr(im_module, "check_internet", lambda: observed_debug_modes.append(im_module.DEBUG_MODE) or False)
+        # The run waits for the network after a failed check, so the wait ends it here
+        monkeypatch.setattr(im_module, "interruptible_sleep", Mock(side_effect=SystemExit(1)))
 
         with pytest.raises(SystemExit) as exc:
             im_module.run_main()

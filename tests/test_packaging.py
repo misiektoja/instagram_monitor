@@ -231,6 +231,16 @@ def test_the_requirements_file_matches_the_packaged_dependencies():
     assert 'colorama; platform_system == "Windows"' in requirements
 
 
+# Verifies both install paths stay below the curl_cffi release that stopped using the system resolver
+def test_both_install_paths_cap_curl_cffi_below_its_own_resolver(im_module):
+    cap = re.escape("<" + ".".join(str(part) for part in im_module.CURL_CFFI_OWN_RESOLVER_VERSION))
+    pyproject = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    requirements = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8")
+
+    assert re.search(rf'^  "curl_cffi[^"]*{cap}",$', pyproject, re.M)
+    assert re.search(rf"^curl_cffi{cap}$", requirements, re.M)
+
+
 # Verifies the minimum supported Python version is declared once and matches the packaging metadata
 def test_the_minimum_python_version_is_declared_once(im_module):
     pyproject = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
