@@ -8898,12 +8898,17 @@ def _anonymous_profile_info(bot: instaloader.Instaloader, username: str) -> Dict
     if target is None:
         status = 404
         if not ANONYMOUS_PROFILE_LOOKUP_GONE:
+            # Asked once, since Instaloader would repeat a refusal that answers the same every time
+            attempts = ctx.max_connection_attempts
+            ctx.max_connection_attempts = 1
             try:
                 return ctx.get_iphone_json(path, {})
             except instaloader.exceptions.QueryReturnedBadRequestException:
                 status = 400
             except instaloader.exceptions.QueryReturnedNotFoundException:
                 pass
+            finally:
+                ctx.max_connection_attempts = attempts
         target = {"data": None, "fetched_at": 0.0, "page_retry_at": 0.0, "page_only": False}
         targets[username] = target
         _announce_public_web_fallback(username, status)
