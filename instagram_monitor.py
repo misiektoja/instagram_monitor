@@ -7202,13 +7202,13 @@ def send_webhook(title, description, color=0x7289DA, fields=None, image_url=None
 
     sanitized_fields = []
     if fields:
-        for field in fields[:WEBHOOK_MAX_FIELDS]:  # type: ignore  # noqa: F821
-            sanitized_name = apply_privacy_substitutions(str(field.get("name", "")))  # type: ignore
-            sanitized_value = apply_privacy_substitutions(str(field.get("value", "")))  # type: ignore
+        for webhook_field in fields[:WEBHOOK_MAX_FIELDS]:  # type: ignore  # noqa: F821
+            sanitized_name = apply_privacy_substitutions(str(webhook_field.get("name", "")))  # type: ignore
+            sanitized_value = apply_privacy_substitutions(str(webhook_field.get("value", "")))  # type: ignore
             sanitized_fields.append({
                 "name": sanitized_name[:WEBHOOK_FIELD_NAME_LIMIT],  # type: ignore  # noqa: F821
                 "value": sanitized_value[:WEBHOOK_FIELD_VALUE_LIMIT],  # type: ignore
-                "inline": field.get("inline", False)
+                "inline": webhook_field.get("inline", False)
             })
 
     webhook_image_url = str(image_url) if image_url else ""
