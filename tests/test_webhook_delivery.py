@@ -97,6 +97,42 @@ def test_sighup_reload_updates_webhook_provider_and_proxy_session(im_module, mon
     assert "new-password" not in output
 
 
+# Loads the suite's per-test reset of module globals into a pytester session
+DETERMINISTIC_GLOBALS_CONFTEST = """
+import importlib.util
+
+spec = importlib.util.spec_from_file_location("suite_conftest", {path!r})
+suite_conftest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(suite_conftest)
+deterministic_globals = suite_conftest.deterministic_globals
+"""
+
+# Leaves a command-line proxy source and dotenv reload state behind, then checks the next test starts clean
+LEAKED_SECRET_SOURCE_TESTS = """
+import instagram_monitor as im
+
+
+def test_leaves_a_command_line_proxy_source():
+    im.DOTENV_RELOAD_STATE.update(base={}, exported=set(), managed={"PROXY_URL"})
+    im.record_secret_source("PROXY_URL", "command line", "https://user:password@proxy.example.test")
+
+
+def test_starts_without_recorded_secret_sources():
+    assert im.SECRET_SOURCES == {}
+    assert im.DOTENV_RELOAD_STATE == {}
+"""
+
+
+# Verifies an earlier test's command-line source cannot make a later SIGHUP reload skip that secret
+def test_secret_sources_do_not_leak_into_the_next_test(pytester):
+    pytester.makeconftest(DETERMINISTIC_GLOBALS_CONFTEST.format(path=str(Path(__file__).with_name("conftest.py"))))
+    pytester.makepyfile(LEAKED_SECRET_SOURCE_TESTS)
+
+    result = pytester.runpytest_inprocess("-p", "no:seleniumbase")
+
+    result.assert_outcomes(passed=2)
+
+
 class TestSendWebhook:
     # A successful JSON webhook call formats payload, headers, fields and privacy substitutions
     def test_json_payload_is_sanitized_and_posted(self, im_module, monkeypatch):
