@@ -68,19 +68,25 @@ def recording_index() -> Iterator[tuple[str, list]]:
     thread.join(timeout=5)
 
 
-# Installs the built wheel into an isolated command environment
-@pytest.fixture(scope="module")
-def installed_package(package_test_directory: Path, built_wheel: Path, recording_index: tuple[str, list]) -> tuple[Path, Path]:
-    environment_directory = package_test_directory / "venv"
+# Creates an isolated command environment and installs the wheel into it, returning its Python and console paths
+def install_wheel(environment_directory: Path, wheel: Path, index_url: str, cache_directory: Path) -> tuple[Path, Path]:
     venv.EnvBuilder(with_pip=True, system_site_packages=True).create(environment_directory)
     python_executable = environment_directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     # A fresh pip cache makes pip check for a newer pip, which the loopback index would record
-    environment = dict(os.environ, PIP_INDEX_URL=recording_index[0], PIP_CACHE_DIR=str(package_test_directory / "pip-cache"))
-    result = subprocess.run([str(python_executable), "-m", "pip", "install", "--no-deps", "--no-index", str(built_wheel)], env=environment, check=False, capture_output=True, text=True)
+    environment = dict(os.environ, PIP_INDEX_URL=index_url, PIP_CACHE_DIR=str(cache_directory))
+    # An inherited PYTHONPATH can expose the build's egg-info in the source tree, which pip reads as this wheel installed
+    environment.pop("PYTHONPATH", None)
+    result = subprocess.run([str(python_executable), "-m", "pip", "install", "--no-deps", "--no-index", str(wheel)], env=environment, check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     console_executable = environment_directory / ("Scripts/instagram_monitor.exe" if os.name == "nt" else "bin/instagram_monitor")
-    assert console_executable.is_file()
+    assert console_executable.is_file(), result.stdout + result.stderr
     return python_executable, console_executable
+
+
+# Installs the built wheel once for the installed-CLI tests
+@pytest.fixture(scope="module")
+def installed_package(package_test_directory: Path, built_wheel: Path, recording_index: tuple[str, list]) -> tuple[Path, Path]:
+    return install_wheel(package_test_directory / "venv", built_wheel, recording_index[0], package_test_directory / "pip-cache")
 
 
 # Runs the installed console command from outside the source tree
@@ -117,6 +123,13 @@ def test_wheel_contains_entry_point_and_runtime_assets(built_wheel: Path):
 # Installs the wheel without consulting a package index, which keeps the suite offline
 def test_installing_the_wheel_consults_no_index(installed_package: tuple[Path, Path], recording_index: tuple[str, list]):
     assert recording_index[1] == []
+
+
+# The source tree on the caller's PYTHONPATH, as PYTHONPATH=. pytest sets it
+def test_installing_the_wheel_ignores_the_callers_python_path(package_test_directory: Path, built_wheel: Path, recording_index: tuple[str, list], monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PYTHONPATH", str(PROJECT_ROOT))
+    _python_executable, console_executable = install_wheel(package_test_directory / "python-path-venv", built_wheel, recording_index[0], package_test_directory / "pip-cache")
+    assert console_executable.is_file()
 
 
 # Verifies the installed console exposes version and complete argument help
