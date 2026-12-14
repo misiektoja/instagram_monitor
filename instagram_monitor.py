@@ -5654,9 +5654,13 @@ def _colorize_line(line):
             return f"{label}{colorize('proxy_ip', value)}" + ("\n" if line.endswith("\n") else "")
         return _apply_style_nested(line, "proxy_ip")
 
-    # Session mode is free-form text (e.g. "No login ..."), kept plain so "No" is not coloured as a boolean
+    # The whole session mode is coloured, so a no-login run with limited data stands out. "No" is not a boolean here
     if line.startswith("* Session mode:"):
-        return line
+        label, mode = _split_output_label(line, ("Session mode:",)) or (line, "")
+        style = "boolean_true" if mode.startswith("Logged in") else "warning" if mode.startswith("No login") else None
+        if style is None:
+            return line
+        return f"{label}{colorize(style, mode)}" + ("\n" if line.endswith("\n") else "")
 
     # The numeric account ID is an identifier, not a name, so it keeps the identifier colour
     labeled_value = _split_output_label(line, ("User ID:",))
@@ -21692,6 +21696,8 @@ def run_main():
     summary_rows: List[StartupSummaryRow] = []
 
     summary_rows.append(StartupSummaryRow("Targets", ", ".join(targets), concise=True))
+    # Not a shared row. It sits near the top because a no-login run collects much less data
+    summary_rows.append(StartupSummaryRow("Session mode", mode_of_the_tool, concise=True))
     summary_rows.append(StartupSummaryRow("Polling interval", f"[ {display_time(check_interval_low)} - {display_time(INSTA_CHECK_INTERVAL + RANDOM_SLEEP_DIFF_HIGH)} ]", concise=True))
 
     hours_ranges_str = ""
@@ -21725,7 +21731,6 @@ def run_main():
     else:
         summary_rows.append(StartupSummaryRow("Output directory", str(Path.cwd()), concise=True))
 
-    summary_rows.append(StartupSummaryRow("Session mode", mode_of_the_tool, concise=True))
     summary_rows.append(StartupSummaryRow("Human mode", f"{BE_HUMAN}" + (" (Verbose)" if BE_HUMAN_VERBOSE else ""), concise=bool(BE_HUMAN)))
     summary_rows.append(StartupSummaryRow("Skip session login", str(SKIP_SESSION), concise=bool(SKIP_SESSION)))
     summary_rows.append(StartupSummaryRow("Skip fetching followers", str(SKIP_FOLLOWERS), concise=bool(SKIP_FOLLOWERS)))
