@@ -47,7 +47,7 @@ installed copy of the package.
 | `test_time_and_dates.py` | `display_time`, `calculate_timespan`, hour formatting, timezone conversions |
 | `test_privacy.py` | `apply_privacy_substitutions` (string/dict/list recursion, invalid entries) |
 | `test_notifications.py` | Webhook URL validation, Discord markdown escaping, credential masking, payload templating |
-| `test_webhook_delivery.py` | `send_webhook` payload formatting, gates and retry behavior with fake HTTP |
+| `test_webhook_delivery.py` | `send_webhook` payload formatting, gates and retry behavior with fake HTTP, plus the SIGHUP reload of the webhook and proxy settings after another test recorded secret sources |
 | `test_paginated_fetching.py` | `fetch_usernames_paginated` batching, limits, completion state and stop-event behavior |
 | `test_profile_resolution.py` | Resolving a target through search (or its public profile page once search answers 404) and GraphQL instead of the retired profile endpoint, id caching and the failure class that keeps the account running when a retired endpoint or the refused `graphql/query` answers `feedback_required` |
 | `test_instaloader_compatibility.py` | The tool's patches on Instaloader methods: arguments that newer Instaloader releases add pass through. Signed-in profile, post, reel, story and session check requests go to the web app endpoint instead of the refused `graphql/query`. Every session check reads the start page again, also with the check Instaloader 4.16.1 brings |
