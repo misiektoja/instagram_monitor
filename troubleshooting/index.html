@@ -555,6 +555,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#instagram-rejects-the-saved-session" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Instagram Rejects the Saved Session
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#anonymous-runs-are-rate-limited" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -836,6 +847,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#instagram-rejects-the-saved-session" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Instagram Rejects the Saved Session
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#anonymous-runs-are-rate-limited" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1057,6 +1079,11 @@
 <td><a href="../configuration/#logged-in-mode-with-session-login">Logged-In Mode</a></td>
 </tr>
 <tr>
+<td><code>The start page did not contain the token fb_dtsg</code> or an import ends with <code>HTTP 302</code></td>
+<td>Instagram no longer accepts the saved or imported session</td>
+<td><a href="#instagram-rejects-the-saved-session">Instagram Rejects the Saved Session</a></td>
+</tr>
+<tr>
 <td>Follower and following lists stop working</td>
 <td>The session was invalidated or rate limited</td>
 <td><a href="#follower-and-following-lists-stop-working">Follower and Following Lists Stop Working</a></td>
@@ -1129,6 +1156,10 @@
 <p>A <code>400 Bad Request</code> naming <code>feedback_required</code> means Instagram is limiting what the logged-in account or your IP address may do for a while. Instagram shows this as a "Try Again Later" notice. It is not a checkpoint: Instagram in your browser may keep working, there is nothing to clear there and re-importing the session does not lift it. The circuit breaker stops the account so no further request is made and <code>--exposure</code> counts it as <code>action_block</code>.</p>
 <p>The same reply naming <code>graphql/query</code> is not this limit. Instagram refuses most queries on that endpoint for every signed-in session. See <a href="#profile-lookups-report-a-retired-endpoint">Profile Lookups Report a Retired Endpoint</a>.</p>
 <p>Make no requests from that account and that network for several hours, then run <code>instagram_monitor --doctor</code> again. If the same session works from another network, such as a mobile connection, the limit is on your IP address rather than the account. Once it passes, raise <code>INSTA_CHECK_INTERVAL</code>, monitor fewer users and follow the <a href="../anti-detection/">anti-detection guidance</a>. A limit that returns soon after monitoring resumes means the account is still being watched, so wait longer before the next attempt.</p>
+<h2 id="instagram-rejects-the-saved-session">Instagram Rejects the Saved Session<a class="headerlink" href="#instagram-rejects-the-saved-session" title="Permanent link">&para;</a></h2>
+<p><code>The start page did not contain the token fb_dtsg</code> means Instagram answered the saved session with its signed-out start page. The session was ended or refused on Instagram's side. The account can still work in your browser, because each sign-in is a separate session. The tool reports <code>The saved Instagram session is invalid or expired</code> and the circuit breaker stops the account until the session is replaced.</p>
+<p>Sign in to Instagram in your browser and confirm any security prompt in the app or on the website. Then import that browser's session with <code>--import-browser-session</code>. In a container, mount the profile folder of the browser you signed in with, as shown in <code>docker-compose.yml</code>.</p>
+<p>An import that fails with <code>HTTP 302: redirected to ...</code> names where Instagram sent the session. Ids, one-time values and the query in that address are shown as <code>&lt;redacted&gt;</code>, so the message can be posted in a public issue. <code>/challenge/</code> asks for a verification in the browser. <code>/accounts/login/</code> means the browser session has ended, so sign in again before the import.</p>
 <p><a id="anonymous-runs-are-rate-limited"></a></p>
 <h2 id="anonymous-runs-are-rate-limited">Anonymous Runs Are Rate Limited<a class="headerlink" href="#anonymous-runs-are-rate-limited" title="Permanent link">&para;</a></h2>
 <p>A <code>401 Unauthorized</code> naming <code>Please wait a few minutes before you try again</code> on a run without a session means Instagram is rate-limiting anonymous requests from your IP address. The limit is per address, so it counts every device and tool behind it, and it is often reached on the very first request of a run. Raising the check interval does not lift a limit the run did not cause.</p>
