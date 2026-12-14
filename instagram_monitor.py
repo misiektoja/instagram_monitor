@@ -2951,7 +2951,7 @@ from glob import glob
 import sqlite3
 from sqlite3 import OperationalError, connect
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from urllib.parse import urlsplit, quote
+from urllib.parse import urlsplit, urljoin, quote
 from dataclasses import dataclass, field
 from functools import wraps
 import traceback
@@ -11682,6 +11682,22 @@ def note_graphql_query_reply(query_id: str, response) -> None:
     debug_print("graphql/query refused a query", query=query_id, action="not sent again in this run")
 
 
+# Redirect path segments shown as they are, such as 'challenge' or 'login'. Any other segment is an id or a nonce
+REDIRECT_ROUTE_SEGMENT_RE = re.compile(r"[a-z_-]{1,32}")
+
+
+# Returns a refused reply's redirect target with ids, nonces and the query redacted, else its body start.
+# Users post these errors publicly, and a challenge path can name the account's user id
+def refused_reply_detail(response) -> str:
+    location = response.headers.get("location", "") if response.is_redirect else ""
+    if not location:
+        return response.text[:500]
+    target = urlsplit(urljoin(response.url, location))
+    path = "/".join(part if not part or REDIRECT_ROUTE_SEGMENT_RE.fullmatch(part) else "<redacted>" for part in target.path.split("/"))
+    query = "?<redacted>" if target.query else ""
+    return f"redirected to {target.scheme}://{target.netloc}{path}{query}"
+
+
 # Monkey-patches Instagram request to add human-like jitter and back-off. The session is passed in because
 # Instaloader replaces session.request with a partial, which does not name it
 def instagram_wrap_request(orig_request, session=None):
@@ -11709,7 +11725,7 @@ def instagram_wrap_request(orig_request, session=None):
                 recovery['error'] = error
                 raise
             if response.status_code >= 300:
-                recovery['error'] = instaloader.exceptions.ConnectionException(f"HTTP {response.status_code}: {response.text[:500]}")
+                recovery['error'] = instaloader.exceptions.ConnectionException(f"HTTP {response.status_code}: {refused_reply_detail(response)}")
             return response
         breaker_state = _account_breaker_memory_state() if CIRCUIT_BREAKER else None
         if breaker_state:
@@ -12090,6 +12106,9 @@ def session_recovery_browser_hint() -> str:
     return f" (use --browser {', '.join(others[:-1])} or {others[-1]} to import from one of those instead)" if len(others) > 1 else ""
 
 
+# Instaloader's error for the signed-out start page Instagram serves a saved session it no longer accepts
+SIGNED_OUT_START_PAGE_TERM = "token fb_dtsg"
+
 # Ordered match terms of every recognized failure, shared by the message and failure-class lookups
 FAILURE_TERMS = {
     'rate_limit': ("429", "too many requests", "wait a few minutes", "rate limit", "please wait"),
@@ -12098,7 +12117,7 @@ FAILURE_TERMS = {
     'action_block': ("feedback_required",),
     'challenge': ("challenge", "checkpoint", "automated", "shadow ban", "shadowban", "missing expected data"),
     'session_missing': ("session file",),
-    'auth_expired': ("login_required", "loginrequired", "not logged in", "redirected", "forbidden", "401", "403", "bad credentials", "badcredentials", "wrong password", "checkpoint_required"),
+    'auth_expired': (SIGNED_OUT_START_PAGE_TERM, "login_required", "loginrequired", "not logged in", "redirected", "forbidden", "401", "403", "bad credentials", "badcredentials", "wrong password", "checkpoint_required"),
     'target_unavailable': ("profilenotexists", "does not exist", "not found", "404"),
     'impersonate_unsupported': ("impersonat",),
     'proxy_unresolved': ("could not resolve proxy",),
@@ -13374,7 +13393,13 @@ def check_account_login(bot) -> Optional[str]:
     recovery: Dict[str, Any] = {'remaining': ACCOUNT_RECOVERY_REQUESTS, 'error': None}
     _thread_local.account_recovery = recovery
     try:
-        username = bot.test_login()
+        try:
+            username = bot.test_login()
+        except instaloader.exceptions.LoginRequiredException:
+            # Instaloader raises this for a login redirect of a session with no username yet. The refused reply names it
+            if recovery['error'] is None:
+                raise
+            username = None
         if not username and recovery['error'] is not None:
             raise recovery['error']
         return username
@@ -13629,7 +13654,8 @@ def confirm_session_expired(bot) -> Optional[bool]:
 def note_instagram_failure(error_msg: str, user: str = "", bot=None) -> str:
     failure_class = classify_failure_class(error_msg)
     confirmed = True
-    if failure_class == 'auth_expired' and bot is not None and CIRCUIT_BREAKER:
+    # A signed-out start page is the sign-in check itself, so it needs no second lookup
+    if failure_class == 'auth_expired' and bot is not None and CIRCUIT_BREAKER and SIGNED_OUT_START_PAGE_TERM not in (error_msg or "").lower():
         verdict = confirm_session_expired(bot)
         confirmed = verdict is True
         if not confirmed:
@@ -20047,7 +20073,10 @@ def doctor_check_connectivity(report: DoctorReport, progress: Optional[Callable[
     except Exception as exc:
         message = format_error_message(exc)
         logged_in = bool(SESSION_USERNAME) and not SKIP_SESSION
-        return checks + [doctor_check_from_error("Connectivity", "FAIL", "Instagram not reachable or blocked", message, logged_in, message)]
+        advice = classify_recovery_error(message, is_logged_in=logged_in)
+        # A session Instagram does not accept fails every lookup, which is not a network problem
+        label = advice.summary if logged_in and advice.code.startswith("session.") else "Instagram not reachable or blocked"
+        return checks + [make_doctor_check("Connectivity", "FAIL", label, message, advice)]
 
 
 # Confirms each configured target profile can be fetched
