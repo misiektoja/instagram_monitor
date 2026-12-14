@@ -21145,7 +21145,14 @@ def run_main():
             else:
                 profile = select_chromium_profile_cli(browser, None)
 
-        import_session(browser, cookie_path, session_path, profile=profile)
+        try:
+            import_session(browser, cookie_path, session_path, profile=profile)
+        except CookieImportError as e:
+            raise SystemExit(f"Error: {e}")
+        except (instaloader.exceptions.InstaloaderException, req.exceptions.RequestException) as e:
+            # Instagram refused the session check or could not be reached, which the shared advice explains
+            print_recovery_error(format_error_message(e), is_logged_in=True)
+            sys.exit(1)
         if cfg_path:
             method = _wizard_install_method()
             selected_env = env_path or Path.cwd() / ".env"
