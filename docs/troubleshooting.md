@@ -50,6 +50,7 @@ Every failure is reported in the same three-part shape: what went wrong, a `To f
 | Instagram answers `Try Again Later` | A temporary limit on the account or address | [Instagram Says Try Again Later](#instagram-says-try-again-later) |
 | A run without a session answers `Please wait a few minutes` | Anonymous requests from this IP address are rate limited | [Anonymous Runs Are Rate Limited](#anonymous-runs-are-rate-limited) |
 | Stories, reels or follower details are missing | The run has no logged in session | [Logged-In Mode](configuration.md#logged-in-mode-with-session-login) |
+| `The start page did not contain the token fb_dtsg` or an import ends with `HTTP 302` | Instagram no longer accepts the saved or imported session | [Instagram Rejects the Saved Session](#instagram-rejects-the-saved-session) |
 | Follower and following lists stop working | The session was invalidated or rate limited | [Follower and Following Lists Stop Working](#follower-and-following-lists-stop-working) |
 | The dashboard does not open in a container | The port is not published | [Container Dashboard Does Not Open](#container-dashboard-does-not-open) |
 | The run stops naming a file and a line number | A configuration line is not a plain `SETTING = value` assignment | [Configuration File](configuration.md#configuration-file) |
@@ -103,6 +104,14 @@ A `400 Bad Request` naming `feedback_required` means Instagram is limiting what 
 The same reply naming `graphql/query` is not this limit. Instagram refuses most queries on that endpoint for every signed-in session. See [Profile Lookups Report a Retired Endpoint](#profile-lookups-report-a-retired-endpoint).
 
 Make no requests from that account and that network for several hours, then run `instagram_monitor --doctor` again. If the same session works from another network, such as a mobile connection, the limit is on your IP address rather than the account. Once it passes, raise `INSTA_CHECK_INTERVAL`, monitor fewer users and follow the [anti-detection guidance](anti-detection.md). A limit that returns soon after monitoring resumes means the account is still being watched, so wait longer before the next attempt.
+
+## Instagram Rejects the Saved Session
+
+`The start page did not contain the token fb_dtsg` means Instagram answered the saved session with its signed-out start page. The session was ended or refused on Instagram's side. The account can still work in your browser, because each sign-in is a separate session. The tool reports `The saved Instagram session is invalid or expired` and the circuit breaker stops the account until the session is replaced.
+
+Sign in to Instagram in your browser and confirm any security prompt in the app or on the website. Then import that browser's session with `--import-browser-session`. In a container, mount the profile folder of the browser you signed in with, as shown in `docker-compose.yml`.
+
+An import that fails with `HTTP 302: redirected to ...` names where Instagram sent the session. Ids, one-time values and the query in that address are shown as `<redacted>`, so the message can be posted in a public issue. `/challenge/` asks for a verification in the browser. `/accounts/login/` means the browser session has ended, so sign in again before the import.
 
 <a id="anonymous-runs-are-rate-limited"></a>
 ## Anonymous Runs Are Rate Limited
