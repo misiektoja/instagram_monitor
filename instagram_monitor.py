@@ -12155,6 +12155,11 @@ def failure_term_matches(term: str, message: str) -> bool:
     return term in message
 
 
+# Reports whether a lowercased error message matches any term of one failure class
+def failure_class_matches(name: str, message: str) -> bool:
+    return any(failure_term_matches(term, message) for term in FAILURE_TERMS[name])
+
+
 # Returns True when a failure came from an endpoint Instagram retired. Needs the endpoint name and feedback_required,
 # since a 401 or a timeout on the same path keeps its usual meaning
 def is_retired_endpoint_error(error_msg) -> bool:
@@ -12171,7 +12176,7 @@ def classify_failure_class(error_msg: str) -> str:
             if is_retired_endpoint_error(m):
                 return name
             continue
-        if any(failure_term_matches(t, m) for t in FAILURE_TERMS[name]):
+        if failure_class_matches(name, m):
             return name
     return 'unknown'
 
@@ -12449,14 +12454,14 @@ def classify_error_parts(error_msg: str, is_logged_in: bool = False) -> Tuple[st
     m = (error_msg or "").lower()
 
     # Rate limiting or TLS-fingerprint blocks
-    if any(t in m for t in FAILURE_TERMS['rate_limit']):
+    if failure_class_matches('rate_limit', m):
         # Anonymous requests are limited per IP address, so slowing down cannot lift a limit this run did not cause
         if not is_logged_in:
             return "instagram.rate_limited", "Instagram is rate-limiting anonymous requests from this IP", "Instagram is rate-limiting anonymous requests from this IP address, which counts everything behind it and is often hit on the very first request. Wait for it to pass or use another address. A session login is limited per account instead, so importing one usually works from here", ANONYMOUS_RATE_LIMIT_GUIDE_URL, True
         return "instagram.rate_limited", "Instagram is rate-limiting this account or IP", "Instagram is rate-limiting you. Raise INSTA_CHECK_INTERVAL and set ENABLE_JITTER = True in the configuration file, then restart and monitor fewer users. To use command-line settings instead, include --check-interval SECONDS --enable-jitter on each run", ANTI_DETECTION_INTERVAL_GUIDE_URL, True
 
     # A failed public fallback describes a limit on the IP address, never the session it does not use
-    if any(t in m for t in FAILURE_TERMS['public_fallback']):
+    if failure_class_matches('public_fallback', m):
         return "instagram.public_fallback_failed", "Instagram refuses this profile's lookup and its public pages could not be read", f"Instagram refuses the anonymous profile lookup for this account, so the tool reads its public embed and profile page instead, and that failed too. HTTP 401 or a login redirect is usually a limit on this IP address that passes with time. Importing a session with '{session_recovery_command()}'{session_recovery_browser_hint()} reads profiles another way", ANONYMOUS_PROFILE_FALLBACK_GUIDE_URL, True
 
     # A retired endpoint answers feedback_required for any account, so its reply is not read as an account block
@@ -12466,52 +12471,52 @@ def classify_error_parts(error_msg: str, is_logged_in: bool = False) -> Tuple[st
         return "instagram.endpoint_retired", "Instagram no longer answers the profile endpoint this lookup used", "Instagram retired 'api/v1/users/web_profile_info/' for accounts that are signed in. Your account is not blocked and there is nothing to clear. Profiles are read over GraphQL instead, and this endpoint is tried only for a target the search does not list, so check that the target name is spelled correctly and still exists", RETIRED_ENDPOINT_GUIDE_URL, False
 
     # A temporary limit ("Try Again Later") that only time clears, so the checkpoint advice does not apply
-    if any(t in m for t in FAILURE_TERMS['action_block']):
+    if failure_class_matches('action_block', m):
         return "instagram.action_blocked", "Instagram is temporarily limiting this account or IP", "Instagram answered feedback_required, its 'Try Again Later' notice that limits what this account or this IP address may do for a while. It is not a checkpoint, so there is nothing to clear in the browser and re-importing the session does not lift it. Make no requests from this account and this network for several hours, then run --doctor again. If it works from another network, the limit is on your IP address. Once it passes, raise the check interval and monitor fewer users", ACTION_BLOCK_GUIDE_URL, False
 
     # Challenge, checkpoint or shadowban
-    if any(t in m for t in FAILURE_TERMS['challenge']):
+    if failure_class_matches('challenge', m):
         return "instagram.challenge", "Instagram is asking this session or IP to pass a challenge", f"Instagram wants this session or IP to pass a challenge. Open Instagram in your browser, clear any checkpoint then re-import the session with '{session_recovery_command()}'{session_recovery_browser_hint()}. Also raise the check interval", ANTI_DETECTION_SESSION_GUIDE_URL, False
 
     # Missing session file
-    if any(t in m for t in FAILURE_TERMS['session_missing']):
+    if failure_class_matches('session_missing', m):
         return "session.missing", "No saved Instagram session was found", f"No saved session was found for this account. Create one with '{session_recovery_command()}'{session_recovery_browser_hint()} after signing in to Instagram in that browser, or with 'instaloader -l <your_insta_user>'. In the Web Dashboard you can import from the Session page", SESSION_IMPORT_GUIDE_URL, False
 
     # Invalid or expired session
-    if any(t in m for t in FAILURE_TERMS['auth_expired']):
+    if failure_class_matches('auth_expired', m):
         return "session.expired", "The saved Instagram session is invalid or expired", f"Your Instagram session looks invalid or expired. Re-import it with '{session_recovery_command()}'{session_recovery_browser_hint()} after signing in to Instagram in that browser, or recreate it with 'instaloader -l <your_insta_user>'. In the Web Dashboard you can re-import from the Session page", SESSION_IMPORT_GUIDE_URL, False
 
     # Profile not found
-    if any(t in m for t in FAILURE_TERMS['target_unavailable']):
+    if failure_class_matches('target_unavailable', m):
         fix = "Check the target username is spelled correctly and the account still exists and is reachable"
         if is_logged_in:
             fix += ". If the username is correct, your session or IP may be temporarily flagged"
         return "target.not_found", "Instagram could not find the requested profile", fix, MONITORING_GUIDE_URL, False
 
     # An unsupported impersonation target surfaces as a connection error, so name the real cause before the network hint
-    if any(t in m for t in FAILURE_TERMS['impersonate_unsupported']):
+    if failure_class_matches('impersonate_unsupported', m):
         return "config.impersonate_unsupported", "The configured browser profile cannot be impersonated", "The configured browser profile is not one curl_cffi can impersonate. Save CURL_CFFI_IMPERSONATE = 'auto' in the configuration file or include --impersonate auto on each run. A supported target such as chrome, safari, edge or firefox also works", HTTP_BACKEND_GUIDE_URL, False
 
     # An unresolvable proxy hostname is the one resolution failure the proxy guide fits
-    if any(t in m for t in FAILURE_TERMS['proxy_unresolved']):
+    if failure_class_matches('proxy_unresolved', m):
         return "proxy.unresolved", "The configured proxy hostname could not be resolved", "The proxy hostname you configured cannot be resolved. Check PROXY_URL for a typo and confirm the proxy host is reachable from this machine", PROXY_GUIDE_URL, False
 
     # DNS failures are resolver-side, so they need their own fix before the generic network branch swallows them
-    if any(t in m for t in FAILURE_TERMS['dns_failure']):
+    if failure_class_matches('dns_failure', m):
         return "network.dns", "Instagram's address could not be resolved", dns_failure_fix(), CONNECTION_GUIDE_URL, True
 
     if "net::err_cert_" in m or "net::err_proxy_certificate_invalid" in m:
         return "network.browser_certificate", "The browser rejected a TLS certificate", "Check the certificate validity, hostname and system clock. If your proxy intercepts TLS, trust its CA in the browser's certificate store and restart the monitor. PROXY_CERT_PATH applies to HTTP clients and does not add browser trust", BROWSER_FOLLOW_LIST_GUIDE_URL, False
 
     # Network or connectivity problems
-    if any(t in m for t in FAILURE_TERMS['network']):
+    if failure_class_matches('network', m):
         return "network.unavailable", "Instagram could not be reached", "Usually nothing to do, the tool retries on its own. If it continues, check network access, DNS, firewall and proxy settings. Check the proxy first if --enable-proxy is set", CONNECTION_GUIDE_URL, True
 
     if "follower list dialog" in m:
         return "instagram.browser_dialog", "Instagram's browser follower list dialog could not be read", "Set FOLLOW_LIST_BROWSER_HEADLESS to False to inspect the page. If the list loads slowly, raise FOLLOW_LIST_BROWSER_TIMEOUT. If it opens normally but the tool still fails, update instagram_monitor and report the browser layout error if it persists", BROWSER_FOLLOW_LIST_GUIDE_URL, True
 
     # Deprecated GraphQL doc_id returning null data, or a temporary block
-    if any(t in m for t in FAILURE_TERMS['schema_change']):
+    if failure_class_matches('schema_change', m):
         return "instagram.empty_data", "Instagram returned empty data for this query", "Instagram returned empty data for this query. This is usually a temporary block (raise INSTA_CHECK_INTERVAL and set ENABLE_JITTER = True in the configuration file, then restart) or an Instagram API change (update instagram_monitor to the latest version and report it at https://github.com/misiektoja/instagram_monitor/issues if you are already current)", ANTI_DETECTION_INTERVAL_GUIDE_URL, True
 
     return "unknown", "An unexpected error stopped the requested action", unknown_failure_fix(), DIAGNOSTICS_GUIDE_URL, True
