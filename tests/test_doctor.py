@@ -1356,6 +1356,43 @@ def test_the_live_checks_are_skipped_without_instaloader(im_module, monkeypatch)
     assert all(row.detail.startswith("Instaloader could not be initialised") for row in (session[0], connectivity[-1], targets[0]))
 
 
+# A lookup that fails because Instagram does not accept the session names the session, not the network
+def test_connectivity_names_a_rejected_session(im_module, monkeypatch):
+    monkeypatch.setattr(im_module, "SESSION_USERNAME", "monitor_account")
+    monkeypatch.setattr(im_module, "SKIP_SESSION", False)
+    monkeypatch.setattr(im_module, "check_internet", lambda **kwargs: True)
+
+    def signed_out(bot, user):
+        raise im_module.instaloader.exceptions.BadResponseException("The start page did not contain the token fb_dtsg.")
+
+    monkeypatch.setattr(im_module, "profile_from_username_resilient", signed_out)
+    report = im_module.DoctorReport()
+    report.bot = object()
+
+    row = im_module.doctor_check_connectivity(report)[-1]
+
+    assert (row.status, row.label) == ("FAIL", "The saved Instagram session is invalid or expired")
+    assert row.advice.code == "session.expired"
+    assert "fb_dtsg" in row.detail
+
+
+# A run without a session has no saved session to blame, so a refused lookup keeps the network label
+def test_connectivity_does_not_name_a_session_in_no_login_mode(im_module, monkeypatch):
+    monkeypatch.setattr(im_module, "SESSION_USERNAME", "")
+    monkeypatch.setattr(im_module, "check_internet", lambda **kwargs: True)
+
+    def refused(bot, user):
+        raise im_module.instaloader.exceptions.ConnectionException("403 Forbidden when accessing https://i.instagram.com/api/v1/users/web_profile_info/?username=instagram")
+
+    monkeypatch.setattr(im_module, "profile_from_username_resilient", refused)
+    report = im_module.DoctorReport()
+    report.bot = object()
+
+    row = im_module.doctor_check_connectivity(report)[-1]
+
+    assert (row.status, row.label) == ("FAIL", "Instagram not reachable or blocked")
+
+
 # One row shape and one advice shape across the family: the advice rides on the row and its fix carries the guide
 def test_the_doctor_row_and_its_advice_share_one_contract(im_module):
     row_parameters = list(inspect.signature(im_module.make_doctor_check).parameters.values())

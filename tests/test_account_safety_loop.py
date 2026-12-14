@@ -98,6 +98,15 @@ class TestTheLoopStopsAnAccountItKeepsFailingAgainst:
         # The healthy check plus the one that failed. The breaker stops the loop before a third
         assert len(target_lookups) == 2
 
+    # The signed-out start page Instagram serves a rejected session stops the loop the same way
+    def test_a_signed_out_start_page_arms_the_breaker_and_halts_the_loop(self, monitored_account):
+        target_lookups = _run_loop(monitored_account, im.instaloader.exceptions.BadResponseException("The start page did not contain the token fb_dtsg."))
+
+        breaker = im.circuit_breaker_state()
+        assert breaker is not None
+        assert breaker["failure_class"] == "auth_expired"
+        assert len(target_lookups) == 2
+
     # A challenge on any endpoint arms the breaker before the run ends. Without the Web Dashboard the tool exits
     def test_a_challenge_arms_the_breaker_before_the_flagged_session_ends_the_run(self, monitored_account):
         with pytest.raises(SystemExit):
