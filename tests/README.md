@@ -78,7 +78,7 @@ installed copy of the package.
 | `test_terminal_color.py` | The colour engine: theme resolution, line rules, quoted content and the shipped theme keys |
 | `test_tls_verification.py` | Every request honouring `VERIFY_SSL`, what is reported while it is off and its shipped default |
 | `test_exposure_ledger.py` | The identity exposure ledger, the daily budget and the account circuit breaker |
-| `test_account_recovery.py` | Restart and import recovery through the two requests of a session check, preserved counters, concurrent starts and dashboard resumption |
+| `test_account_recovery.py` | Restart and import recovery through the two requests of a session check, preserved counters, concurrent starts and dashboard resumption. A signed-out start page reads as an expired session and stops the account, and a redirected import names its target and prints its advice |
 | `test_missed_alert_recovery.py` | The recovery alert sent to a channel that never received the failure alert |
 | `test_account_safety_loop.py` | The real monitoring loop stopping an account Instagram keeps refusing, and leaving a transient fault alone |
 | `test_human_simulation.py` | The BeHuman activity simulation: its guards, the REST Explore and followee actions and the hashtag action that signed-in sessions skip |
