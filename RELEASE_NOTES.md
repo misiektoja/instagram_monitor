@@ -4,11 +4,12 @@ This is a high-level summary of the most important changes.
 
 # Changes in 4.2.2 (14 Dec 2026)
 
-Version **4.2.2** reports a session that Instagram **no longer accepts** as an expired session, instead of an unexpected error or a network problem. The **Firefox import** no longer mixes the cookies of Firefox containers and of Instagram posts embedded in other sites. The **Docker image** now runs on **Debian 13**.
+Version **4.2.2** reports a session that Instagram **no longer accepts** as an expired session, instead of an unexpected error or a network problem. The **Firefox import** no longer mixes the cookies of Firefox containers and of Instagram posts embedded in other sites. The **Docker image** now runs on **Debian 13**. The startup summary shows the **session mode** near the top, in colour.
 
 **Features and improvements**:
 
 - **IMPROVE:** **Docker image on Debian 13** - The Docker image is now built on **Debian 13 (trixie)** instead of Debian 12 (bookworm), which has had only long-term support since July 2026. The `docker run` and Docker Compose commands are unchanged, including runs as the host user. Images built on top of it install Debian 13 packages
+- **IMPROVE:** **Session mode stands out in the startup summary** - The `Session mode` row now comes right after `Targets` and is coloured: **yellow** for `No login (limited data)` and **green** for `Logged in (full data)`. A run without a session, which collects much less data, is easy to spot. The colours follow the `warning` and `boolean_true` entries of `COLOR_THEME`
 
 **Bug fixes**:
 
