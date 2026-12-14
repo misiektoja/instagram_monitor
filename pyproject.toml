@@ -81,7 +81,8 @@ ignore = ["F541", "B904"]
 # Run the in-repo source, never an installed copy, by putting the project root first on sys.path
 pythonpath = ["."]
 testpaths = ["tests"]
-addopts = "-ra"
+# SeleniumBase's auto-loaded plugin, unused here, writes downloaded_files/dashboard.lock under xdist
+addopts = "-ra -p no:seleniumbase"
 markers = [
   "e2e: browser-level tests that require Playwright and Chromium",
 ]
