@@ -421,6 +421,25 @@ def test_the_tls_row_colours_its_state(im_module, monkeypatch):
     assert off_row == f"* TLS verification:             \033[31mOff{im_module.ANSI_RESET}, server certificates are not checked"
 
 
+@pytest.mark.parametrize("mode, style", [("Logged in (full data)", "boolean_true"), ("No login (limited data)", "warning")])
+# The session mode row colours its whole value by mode
+def test_the_session_mode_row_colours_its_mode(im_module, monkeypatch, mode, style):
+    monkeypatch.setattr(im_module, "COLOR_ENABLED", True)
+    monkeypatch.setattr(im_module, "_COLOR_STYLES", {"boolean_true": "<on>", "boolean_false": "<off>", "warning": "<warning>"})
+    monkeypatch.setattr(im_module, "ANSI_RESET", "<reset>")
+    marker = {"boolean_true": "<on>", "warning": "<warning>"}[style]
+
+    assert im_module._colorize_line(f"* Session mode:                 {mode}\n") == f"* Session mode:                 {marker}{mode}<reset>\n"
+
+
+# An unrecognised session mode stays plain
+def test_an_unknown_session_mode_stays_plain(im_module, monkeypatch):
+    monkeypatch.setattr(im_module, "COLOR_ENABLED", True)
+    monkeypatch.setattr(im_module, "_COLOR_STYLES", {"boolean_true": "<on>", "boolean_false": "<off>", "warning": "<warning>"})
+
+    assert im_module._colorize_line("* Session mode:                 Unknown") == "* Session mode:                 Unknown"
+
+
 HELP_SAMPLE = """usage: monitor [-h] [--config-file PATH] [TARGET]
 
 positional arguments:

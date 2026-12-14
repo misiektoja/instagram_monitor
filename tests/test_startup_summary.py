@@ -53,6 +53,15 @@ def test_the_shared_summary_rows_match_the_sibling_tools(im_module, monkeypatch,
     assert [label for label in printed if label in SHARED_ROW_ORDER] == list(SHARED_ROW_ORDER)
 
 
+@pytest.mark.parametrize("extra_args", [(), ("--verbose",), ("--skip-session",)])
+# The session mode row follows the targets row in every view
+def test_the_session_mode_row_follows_the_targets(im_module, monkeypatch, capsys, tmp_path, extra_args):
+    output = rendered_summary(im_module, monkeypatch, capsys, tmp_path, *extra_args)
+
+    printed = [match.group("label") for line in output.splitlines() if (match := SUMMARY_LINE_RE.match(line))]
+    assert printed[:2] == ["Targets", "Session mode"]
+
+
 # Verifies every label fits the column the sibling monitors align their values in
 def test_every_summary_value_starts_in_the_shared_column(im_module, monkeypatch, capsys, tmp_path):
     output = rendered_summary(im_module, monkeypatch, capsys, tmp_path, "--verbose")
