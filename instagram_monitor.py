@@ -2949,7 +2949,7 @@ from itertools import islice
 from typing import Optional, Sequence, Set, Tuple, Any, Callable, Dict, List, TypeVar, cast
 from glob import glob
 import sqlite3
-from sqlite3 import OperationalError, connect
+from sqlite3 import connect
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit, urljoin, quote
 from dataclasses import dataclass, field
@@ -9828,7 +9828,8 @@ def instagram_session_expiries(cookie_file, firefox: bool = False) -> Optional[L
         # Old Firefox profiles have no expiry column, which is read as no expiry, not as unreadable
         columns = {str(row[1]).lower() for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         expiry_column = ("expiry" if firefox else "expires_utc") if ("expiry" if firefox else "expires_utc") in columns else "0"
-        rows = conn.execute(f"SELECT {expiry_column} FROM {table} WHERE name = ? AND {column} IN ({placeholders})", (INSTAGRAM_SESSION_COOKIE, *INSTAGRAM_COOKIE_HOSTS)).fetchall()
+        own_jars = f" AND originAttributes NOT LIKE '%{FIREFOX_EMBED_JAR_TERM}%'" if firefox and "originattributes" in columns else ""
+        rows = conn.execute(f"SELECT {expiry_column} FROM {table} WHERE name = ? AND {column} IN ({placeholders}){own_jars}", (INSTAGRAM_SESSION_COOKIE, *INSTAGRAM_COOKIE_HOSTS)).fetchall()
     except sqlite3.DatabaseError:
         return None
     finally:
@@ -9895,6 +9896,29 @@ def resolve_offered_firefox_cookiefile(requested_path):
     raise CookieImportError("Select a Firefox profile from the detected list. Only cookie databases found in your Firefox profiles can be imported here.")
 
 
+# Marks the partitioned jar Firefox keeps for Instagram embedded in another site, which Instagram's own tab never uses
+FIREFOX_EMBED_JAR_TERM = "partitionKey="
+
+
+# Returns the Instagram cookies of one Firefox cookie jar: the default one when its session is live, else the
+# signed-in container used last. Jars are never mixed, since a cookie set from several jars is no browser's session
+def read_firefox_instagram_jar(conn) -> Dict[str, str]:
+    columns = {str(row[1]).lower() for row in conn.execute("PRAGMA table_info(moz_cookies)").fetchall()}
+    instagram = "baseDomain = 'instagram.com'" if "basedomain" in columns else "(host = 'instagram.com' OR host LIKE '%.instagram.com')"
+    # Firefox before containers and cookie partitioning has a single jar
+    if "originattributes" not in columns:
+        return dict(conn.execute(f"SELECT name, value FROM moz_cookies WHERE {instagram}"))
+    expiry = "expiry" if "expiry" in columns else "0"
+    last_used = "lastAccessed" if "lastaccessed" in columns else "0"
+    sessions = conn.execute(f"SELECT originAttributes, {expiry}, {last_used} FROM moz_cookies WHERE {instagram} AND name = ?", (INSTAGRAM_SESSION_COOKIE,)).fetchall()
+    now = time.time()
+    # A live session ranks first, then the default jar, then the jar used last. An expired session still names its
+    # jar, so the import can say when it expired
+    ranked = [(firefox_cookie_expiry_seconds(expires) <= 0 or firefox_cookie_expiry_seconds(expires) > now, jar == "", numeric_cookie_field(used), jar) for jar, expires, used in sessions if FIREFOX_EMBED_JAR_TERM not in str(jar)]
+    jar = max(ranked)[3] if ranked else ""
+    return dict(conn.execute(f"SELECT name, value FROM moz_cookies WHERE {instagram} AND originAttributes = ?", (jar,)))
+
+
 # Reads Instagram session cookies from a Firefox cookies.sqlite file and returns them as a name to value dict
 def get_firefox_cookie_dict(cookiefile):
     try:
@@ -9907,15 +9931,7 @@ def get_firefox_cookie_dict(cookiefile):
     except sqlite3.DatabaseError:
         raise CookieImportError(f"'{cookiefile}' is not a valid Firefox cookies.sqlite file")
     try:
-        try:
-            cookie_iter = conn.execute(
-                "SELECT name, value FROM moz_cookies WHERE baseDomain='instagram.com'"
-            )
-        except OperationalError:
-            cookie_iter = conn.execute(
-                "SELECT name, value FROM moz_cookies WHERE host = 'instagram.com' OR host LIKE '%.instagram.com'"
-            )
-        cookie_dict = dict(cookie_iter)
+        cookie_dict = read_firefox_instagram_jar(conn)
     except sqlite3.DatabaseError:
         raise CookieImportError(f"'{cookiefile}' is not a valid Firefox cookies.sqlite file")
     finally:
