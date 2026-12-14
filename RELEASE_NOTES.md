@@ -4,7 +4,11 @@ This is a high-level summary of the most important changes.
 
 # Changes in 4.2.2 (14 Dec 2026)
 
-Version **4.2.2** reports a session that Instagram **no longer accepts** as an expired session, instead of an unexpected error or a network problem. The **Firefox import** no longer mixes the cookies of Firefox containers and of Instagram posts embedded in other sites.
+Version **4.2.2** reports a session that Instagram **no longer accepts** as an expired session, instead of an unexpected error or a network problem. The **Firefox import** no longer mixes the cookies of Firefox containers and of Instagram posts embedded in other sites. The **Docker image** now runs on **Debian 13**.
+
+**Features and improvements**:
+
+- **IMPROVE:** **Docker image on Debian 13** - The Docker image is now built on **Debian 13 (trixie)** instead of Debian 12 (bookworm), which has had only long-term support since July 2026. The `docker run` and Docker Compose commands are unchanged, including runs as the host user. Images built on top of it install Debian 13 packages
 
 **Bug fixes**:
 
