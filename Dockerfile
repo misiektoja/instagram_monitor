@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM python:3.14-slim-bookworm@sha256:3fe1a0b6c2d6b2ebb572906cdabeca75aeb558c0c17db5ffefbcf8094871c32b
+FROM python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -27,9 +27,11 @@ COPY templates ./templates
 # container to an arbitrary host UID and GID, so this one directory is world-writable and sticky.
 # The sticky bit stops one user removing another user's session, and Instaloader writes each session
 # file with mode 0600, so a saved session stays readable only by the account that created it.
+# Debian 13 useradd creates the home directory as 0700, which would hide the volume from a mapped UID.
 RUN chmod 755 /opt/instagram_monitor/instagram_monitor.py && \
     mkdir -p /data /home/instagram/.config/instaloader && \
     chown -R instagram:instagram /opt/instagram_monitor /data /home/instagram && \
+    chmod 755 /home/instagram && \
     chmod 1777 /home/instagram/.config/instaloader
 
 WORKDIR /data
