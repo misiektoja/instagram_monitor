@@ -208,6 +208,28 @@ def test_redirected_import_names_the_target(account, location, target, code):
     assert len(account.calls) == 1
 
 
+# A refused command-line import ends with the redirect target and its advice, not an unhandled error
+def test_refused_cli_import_prints_the_advice(account, monkeypatch, tmp_path, capsys):
+    cookie_file = tmp_path / "cookies.sqlite"
+    cookie_file.write_bytes(b"")
+    account.outcome = 302
+    account.location = "https://www.instagram.com/challenge/AbC123/?next=%2F"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["instagram_monitor.py", "--import-browser-session", "--browser", "firefox", "--cookie-file", str(cookie_file), "--config-file", "none", "--env-file", "none", "--no-color"])
+    previous_stdout = sys.stdout
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            im.run_main()
+    finally:
+        sys.stdout = previous_stdout
+    output = capsys.readouterr().out
+    assert stopped.value.code == 1
+    assert "redirected to https://www.instagram.com/challenge/<redacted>/?<redacted>" in output
+    assert "AbC123" not in output
+    assert "To fix: Instagram wants this session or IP to pass a challenge" in output
+    assert account.saves == []
+
+
 # A signed-out start page under a saved session reads as a session Instagram no longer accepts
 def test_signed_out_start_page_reads_as_an_expired_session(account):
     account.page = SIGNED_OUT_PAGE
