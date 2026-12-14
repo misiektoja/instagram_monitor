@@ -456,7 +456,8 @@ class TestReelsAreOptional:
 class TestSetupAsksAboutReels:
     # Runs a connection section that records which questions were asked and returns scripted answers
     def _section(self, im_module, monkeypatch, answers):
-        import tests.test_setup_wizard as wizard_tests
+        # By module name, since an installed package named tests can shadow the test directory
+        import test_setup_wizard as wizard_tests
 
         with wizard_tests.make_test_directory() as directory_name:
             state = wizard_tests.make_setup_state(im_module, Path(directory_name))
