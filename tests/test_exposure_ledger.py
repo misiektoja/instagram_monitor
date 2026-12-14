@@ -72,6 +72,18 @@ def test_a_status_code_inside_a_number_does_not_classify(message, expected_class
     assert im.classify_failure_class(message) == expected_class
 
 
+# The advice follows the same rule, so an id in a redirect target or a query path cannot choose it
+@pytest.mark.parametrize(("message", "expected_code"), [
+    ("ConnectionException: HTTP 302: redirected to https://www.instagram.com/challenge/14290000/AbC/", "instagram.challenge"),
+    ("JSON Query to api/v1/friendships/4290/followers/: 404 Not Found", "target.not_found"),
+    ("Profile 401club does not exist", "target.not_found"),
+    ("JSON Query to api/v1/friendships/403/followers/: 429 Too Many Requests", "instagram.rate_limited"),
+    ("HTTP error code 401.", "session.expired"),
+])
+def test_a_status_code_inside_a_number_does_not_choose_the_advice(message, expected_code):
+    assert im.classify_recovery_error(message, is_logged_in=True).code == expected_code
+
+
 def test_only_account_level_failures_are_group_c():
     assert im.is_account_level_failure("challenge") is True
     assert im.is_account_level_failure("auth_expired") is True

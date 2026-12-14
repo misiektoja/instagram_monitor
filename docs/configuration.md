@@ -149,6 +149,8 @@ On Windows, Firefox profiles from the regular installer and from the Microsoft S
 
 On Linux, Firefox profiles installed natively, through Snap or through Flatpak are discovered automatically. You can adjust the default Firefox cookie directory permanently via the `FIREFOX_*_COOKIE` configuration options, which are searched before the paths found automatically. The advanced `--cookie-file` option covers any other layout and overrides automatic discovery.
 
+Firefox keeps the cookies of each container, such as the one Facebook Container uses for Instagram, apart from those of its normal tabs. The import reads only one of them: the normal tabs' cookies when Instagram is signed in there, otherwise the signed-in container you used last. Cookies that Instagram posts embedded in other sites leave behind are never read.
+
 <a id="which-browsers-are-supported"></a>
 #### Which browsers are supported
 

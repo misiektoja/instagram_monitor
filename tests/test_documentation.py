@@ -312,7 +312,7 @@ def test_dependabot_watches_every_dependency_source():
     assert all(entry["target-branch"] == "dev" for entry in updates)
 
 
-# Verifies third-party notices stay in step with the dependencies the package actually declares
+# Verifies third-party notices stay in step with the declared dependencies and the Dockerfile base image
 def test_third_party_notices_cover_every_declared_dependency():
     pyproject = read_asset("pyproject.toml")
     notices = read_asset("THIRD_PARTY_NOTICES.md")
@@ -327,7 +327,9 @@ def test_third_party_notices_cover_every_declared_dependency():
 
     missing = sorted(name for name in declared if name.casefold() not in notices.casefold())
     assert missing == []
-    assert_concepts(notices, "GPL-3.0-or-later", "python:3.14-slim-bookworm", "instaloader")
+    base_image = re.search(r"^FROM ([^@\s]+)", read_asset("Dockerfile"), re.M)
+    assert base_image is not None
+    assert_concepts(notices, "GPL-3.0-or-later", base_image.group(1), "instaloader")
 
 
 # Verifies the code scanning and supply chain workflows stay present and keep analyzing this project's language

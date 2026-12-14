@@ -2,6 +2,21 @@
 
 This is a high-level summary of the most important changes.
 
+# Changes in 4.2.2 (14 Dec 2026)
+
+Version **4.2.2** reports a session that Instagram **no longer accepts** as an expired session, instead of an unexpected error or a network problem. The **Firefox import** no longer mixes the cookies of Firefox containers and of Instagram posts embedded in other sites. The **Docker image** now runs on **Debian 13**. The startup summary shows the **session mode** near the top, in colour.
+
+**Features and improvements**:
+
+- **IMPROVE:** **Docker image on Debian 13** - The Docker image is now built on **Debian 13 (trixie)** instead of Debian 12 (bookworm), which has had only long-term support since July 2026. The `docker run` and Docker Compose commands are unchanged, including runs as the host user. Images built on top of it install Debian 13 packages
+- **IMPROVE:** **Session mode stands out in the startup summary** - The `Session mode` row now comes right after `Targets` and is coloured: **yellow** for `No login (limited data)` and **green** for `Logged in (full data)`. A run without a session, which collects much less data, is easy to spot. The colours follow the `warning` and `boolean_true` entries of `COLOR_THEME`
+
+**Bug fixes**:
+
+- **BUGFIX:** **Rejected sessions are reported as expired** - When Instagram answered a saved session with its signed-out start page, the run failed with `The start page did not contain the token fb_dtsg` and an unexpected-error hint, and `--doctor` reported `Instagram not reachable or blocked`. It is now reported as **`The saved Instagram session is invalid or expired`** with the re-import advice, and the circuit breaker pauses the account until the session is replaced. When `--import-browser-session` fails with `HTTP 302`, the error now names **where Instagram redirected**, such as `/challenge/` or `/accounts/login/`, with ids, one-time values and the query shown as `<redacted>`, and the command ends with the matching advice instead of a `CRITICAL ERROR` traceback. See [Instagram Rejects the Saved Session](https://misiektoja.github.io/instagram_monitor/troubleshooting/#instagram-rejects-the-saved-session) (thanks [@ZainAlabiddenAlhilli](https://github.com/ZainAlabiddenAlhilli) for reporting [#170](https://github.com/misiektoja/instagram_monitor/issues/170))
+- **BUGFIX:** **Firefox import reads one cookie jar** - Firefox keeps separate cookies for each container, such as Facebook Container, and for Instagram posts embedded in other sites. The import read all of them together, so it could send Instagram a session with another container's or an embed's cookies, a mix no browser sends. It now reads **the normal tabs' cookies** when Instagram is signed in there, otherwise **the signed-in container used last**. Embed cookies are never read and no longer mark a profile as signed in. See [Session Login Using Browser Cookies](https://misiektoja.github.io/instagram_monitor/configuration/#option-3-session-login-using-browser-cookies-recommended)
+- **BUGFIX:** **Status codes inside ids no longer choose the advice** - An error that held `429`, `401`, `403` or `404` inside a user id, a username or a path could get the advice for that status code, such as rate limit advice for a failed follower list. The advice now reads a status code only as **a whole number**, as the circuit breaker already did
+
 # Changes in 4.2.1 (01 Dec 2026)
 
 Version **4.2.1** fixes `Could not resolve host` errors by requiring **curl_cffi below 0.17**. A run that starts without a network now **waits for it** instead of exiting. Media downloads can go around a proxy with the new **`PROXY_MEDIA`** setting, a failed profile picture check says why it failed and **Python 3.15** is officially supported.

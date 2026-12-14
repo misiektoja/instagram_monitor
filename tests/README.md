@@ -47,7 +47,7 @@ installed copy of the package.
 | `test_time_and_dates.py` | `display_time`, `calculate_timespan`, hour formatting, timezone conversions |
 | `test_privacy.py` | `apply_privacy_substitutions` (string/dict/list recursion, invalid entries) |
 | `test_notifications.py` | Webhook URL validation, Discord markdown escaping, credential masking, payload templating |
-| `test_webhook_delivery.py` | `send_webhook` payload formatting, gates and retry behavior with fake HTTP |
+| `test_webhook_delivery.py` | `send_webhook` payload formatting, gates and retry behavior with fake HTTP, plus the SIGHUP reload of the webhook and proxy settings after another test recorded secret sources |
 | `test_paginated_fetching.py` | `fetch_usernames_paginated` batching, limits, completion state and stop-event behavior |
 | `test_profile_resolution.py` | Resolving a target through search (or its public profile page once search answers 404) and GraphQL instead of the retired profile endpoint, id caching and the failure class that keeps the account running when a retired endpoint or the refused `graphql/query` answers `feedback_required` |
 | `test_instaloader_compatibility.py` | The tool's patches on Instaloader methods: arguments that newer Instaloader releases add pass through. Signed-in profile, post, reel, story and session check requests go to the web app endpoint instead of the refused `graphql/query`. Every session check reads the start page again, also with the check Instaloader 4.16.1 brings |
@@ -60,7 +60,7 @@ installed copy of the package.
 | `test_request_scoping.py` | Instagram hostname classification, per-session jitter isolation and Instaloader copied sessions |
 | `test_anonymous_session_proxy.py` | Instaloader's own page, raw download and HEAD sessions using the configured proxy, TLS verification, the request wrapper and the curl_cffi transport |
 | `test_signed_in_session_proxy.py` | Sessions loaded from a file or created by login and two-factor login using the configured proxy, TLS verification, the request wrapper and the curl_cffi transport, and the two-request account recovery check |
-| `test_session_import.py` | Firefox cookie-domain filtering and canonical session path discovery |
+| `test_session_import.py` | Firefox cookie-domain filtering, reading one Firefox cookie jar without container or embed cookies and canonical session path discovery |
 | `test_scheduling.py` | `CHECK_POSTS_IN_HOURS_RANGE` window logic, next-check computation, cycle probability, interval randomization |
 | `test_session_flags.py` | Error classification and session/IP flag detection with a stubbed profile resolver |
 | `test_parsing_and_useragents.py` | JSON username extraction, follow-string formatting, desktop/mobile user-agent shape |
@@ -78,7 +78,7 @@ installed copy of the package.
 | `test_terminal_color.py` | The colour engine: theme resolution, line rules, quoted content and the shipped theme keys |
 | `test_tls_verification.py` | Every request honouring `VERIFY_SSL`, what is reported while it is off and its shipped default |
 | `test_exposure_ledger.py` | The identity exposure ledger, the daily budget and the account circuit breaker |
-| `test_account_recovery.py` | Restart and import recovery through the two requests of a session check, preserved counters, concurrent starts and dashboard resumption |
+| `test_account_recovery.py` | Restart and import recovery through the two requests of a session check, preserved counters, concurrent starts and dashboard resumption. A signed-out start page reads as an expired session and stops the account, and a redirected import names its target and prints its advice |
 | `test_missed_alert_recovery.py` | The recovery alert sent to a channel that never received the failure alert |
 | `test_account_safety_loop.py` | The real monitoring loop stopping an account Instagram keeps refusing, and leaving a transient fault alone |
 | `test_human_simulation.py` | The BeHuman activity simulation: its guards, the REST Explore and followee actions and the hashtag action that signed-in sessions skip |
@@ -94,7 +94,7 @@ installed copy of the package.
 | `test_notification_escaping.py` | Source-level sweep proving every value reaching an HTML notification body is escaped |
 | `test_email_html.py` | HTML notification bodies: escaping, the ntfy plain form and the plain-text match |
 | `test_documentation.py` | Semantic documentation contracts for commands, concepts and platform variants plus repository metadata: governance files, citation, funding, line endings, the declared editor style, the pinned linter and release integrity |
-| `test_packaging.py` | Wheel contents, an install that consults no package index, installed console help/version, config generation, the curl_cffi version cap and CI coverage of every declared Python version |
+| `test_packaging.py` | Wheel contents, an install that consults no package index and ignores the caller's `PYTHONPATH`, installed console help/version, config generation, the curl_cffi version cap and CI coverage of every declared Python version |
 | `test_browser_e2e.py` | Real Chromium rendering, navigation, target creation and HTTPS proxy certificate checks against local servers |
 | `test_moved_private_settings.py` | Kept credentials across dotenv destination changes and startup error handling |
 

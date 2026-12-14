@@ -36,7 +36,7 @@ def account(monkeypatch, tmp_path):
     monkeypatch.setattr(im, "log_activity", lambda *args, **kwargs: None)
     monkeypatch.setattr(im, "update_ui_data", lambda *args, **kwargs: None)
     monkeypatch.setattr(im, "get_browser_cookie_dict", lambda *args, **kwargs: dict(SESSION_COOKIES))
-    state = SimpleNamespace(calls=[], outcome="saved.account", saves=[], after_request=None, page=SIGNED_IN_PAGE)
+    state = SimpleNamespace(calls=[], outcome="saved.account", saves=[], after_request=None, page=SIGNED_IN_PAGE, location=None)
 
     # Loads synthetic session identity without reading the machine's saved credentials
     def load(bot, username, filename=None):
@@ -60,6 +60,8 @@ def account(monkeypatch, tmp_path):
         else:
             body = json.dumps({"data": {"user": {"username": state.outcome} if isinstance(state.outcome, str) else None}})
         response._content = body.encode()
+        if state.location:
+            response.headers["Location"] = state.location
         if state.after_request:
             state.after_request()
         return response
@@ -185,6 +187,72 @@ def test_import_reuses_validation_to_recover(account, dashboard):
     assert len(account.calls) == 2
     assert im.circuit_breaker_state() is None
     assert im.exposure_snapshot()["identities"] == 17
+
+
+@pytest.mark.parametrize("location, target, code", [
+    ("https://www.instagram.com/challenge/14290000/AbC123/?next=%2F&nonce=one-time", "https://www.instagram.com/challenge/<redacted>/<redacted>/?<redacted>", "instagram.challenge"),
+    ("/accounts/login/?next=%2F", "https://www.instagram.com/accounts/login/?<redacted>", "session.expired"),
+    # Instaloader raises its own error for this form, which the import replaces with the refused reply
+    ("https://www.instagram.com/accounts/login/?next=%2F", "https://www.instagram.com/accounts/login/?<redacted>", "session.expired"),
+])
+# A redirected import names the route it was sent to, with ids, nonces and the query redacted, and gets its advice
+def test_redirected_import_names_the_target(account, location, target, code):
+    account.outcome = 302
+    account.location = location
+    with pytest.raises(im.instaloader.exceptions.ConnectionException) as error:
+        im.import_browser_session_dashboard("firefox", "synthetic.sqlite")
+    message = im.format_error_message(error.value)
+    assert f"redirected to {target}" in message
+    assert not any(private in message for private in ("14290000", "AbC123", "one-time", "next="))
+    assert im.classify_recovery_error(message, is_logged_in=True).code == code
+    assert len(account.calls) == 1
+
+
+# A refused command-line import ends with the redirect target and its advice, not an unhandled error
+def test_refused_cli_import_prints_the_advice(account, monkeypatch, tmp_path, capsys):
+    cookie_file = tmp_path / "cookies.sqlite"
+    cookie_file.write_bytes(b"")
+    account.outcome = 302
+    account.location = "https://www.instagram.com/challenge/AbC123/?next=%2F"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["instagram_monitor.py", "--import-browser-session", "--browser", "firefox", "--cookie-file", str(cookie_file), "--config-file", "none", "--env-file", "none", "--no-color"])
+    previous_stdout = sys.stdout
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            im.run_main()
+    finally:
+        sys.stdout = previous_stdout
+    output = capsys.readouterr().out
+    assert stopped.value.code == 1
+    assert "redirected to https://www.instagram.com/challenge/<redacted>/?<redacted>" in output
+    assert "AbC123" not in output
+    assert "To fix: Instagram wants this session or IP to pass a challenge" in output
+    assert account.saves == []
+
+
+# A signed-out start page under a saved session reads as a session Instagram no longer accepts
+def test_signed_out_start_page_reads_as_an_expired_session(account):
+    account.page = SIGNED_OUT_PAGE
+    bot = im.instaloader_client(max_connection_attempts=1, request_timeout=30, sleep=False, quiet=True)
+    bot.load_session_from_file("saved.account")
+    with pytest.raises(im.instaloader.exceptions.BadResponseException) as error:
+        bot.context._web_api_tokens()
+    message = im.format_error_message(error.value)
+    assert im.classify_failure_class(message) == "auth_expired"
+    assert im.classify_recovery_error(message, is_logged_in=True).code == "session.expired"
+
+
+# In the loop a signed-out start page stops the account without another lookup, since it is the sign-in check itself
+def test_signed_out_start_page_stops_the_account(account):
+    account.page = SIGNED_OUT_PAGE
+    bot = im.instaloader_client(max_connection_attempts=1, request_timeout=30, sleep=False, quiet=True)
+    bot.load_session_from_file("saved.account")
+    with pytest.raises(im.instaloader.exceptions.BadResponseException) as error:
+        bot.context._web_api_tokens()
+    assert not im.note_authenticated_failure(im.format_error_message(error.value), "target", bot)
+    state = im.circuit_breaker_state()
+    assert state is not None and state["failure_class"] == "auth_expired"
+    assert len(account.calls) == 1
 
 
 # An import failure leaves the stopped account and its stored session untouched

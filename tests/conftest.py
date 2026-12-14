@@ -214,4 +214,7 @@ def deterministic_globals(monkeypatch, tmp_path):
     # load_dotenv writes into os.environ and nothing removes it, so loaded secrets would leak into later tests
     for secret in im.SECRET_KEYS:
         monkeypatch.delenv(secret, raising=False)
+    # A secret source one test recorded as the command line would stop a later SIGHUP reload of that secret
+    im.SECRET_SOURCES.clear()
+    im.DOTENV_RELOAD_STATE.clear()
     yield
