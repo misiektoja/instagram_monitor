@@ -2,6 +2,14 @@
 
 This is a high-level summary of the most important changes.
 
+# Changes in 4.2.2 (14 Dec 2026)
+
+Version **4.2.2** reports a session that Instagram **no longer accepts** as an expired session, instead of an unexpected error or a network problem.
+
+**Bug fixes**:
+
+- **BUGFIX:** **Rejected sessions are reported as expired** - When Instagram answered a saved session with its signed-out start page, the run failed with `The start page did not contain the token fb_dtsg` and an unexpected-error hint, and `--doctor` reported `Instagram not reachable or blocked`. It is now reported as **`The saved Instagram session is invalid or expired`** with the re-import advice, and the circuit breaker pauses the account until the session is replaced. When `--import-browser-session` fails with `HTTP 302`, the error now names **where Instagram redirected**, such as `/challenge/` or `/accounts/login/`, with ids, one-time values and the query shown as `<redacted>`, and the command ends with the matching advice instead of a `CRITICAL ERROR` traceback. See [Instagram Rejects the Saved Session](https://misiektoja.github.io/instagram_monitor/troubleshooting/#instagram-rejects-the-saved-session) (thanks [@ZainAlabiddenAlhilli](https://github.com/ZainAlabiddenAlhilli) for reporting [#170](https://github.com/misiektoja/instagram_monitor/issues/170))
+
 # Changes in 4.2.1 (01 Dec 2026)
 
 Version **4.2.1** fixes `Could not resolve host` errors by requiring **curl_cffi below 0.17**. A run that starts without a network now **waits for it** instead of exiting. Media downloads can go around a proxy with the new **`PROXY_MEDIA`** setting, a failed profile picture check says why it failed and **Python 3.15** is officially supported.
