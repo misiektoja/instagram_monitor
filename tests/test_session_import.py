@@ -40,6 +40,84 @@ class TestFirefoxCookieImport:
 
         assert cookies == {"sessionid": "root", "csrftoken": "subdomain"}
 
+    # Builds a current Firefox cookie database. Rows are (jar, name, value, expiry, last used)
+    @staticmethod
+    def _jar_database(path: Path, rows) -> str:
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute("CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER, baseDomain TEXT)")
+            connection.executemany("INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, baseDomain) VALUES (?, ?, ?, '.instagram.com', '/', ?, ?, 'instagram.com')", rows)
+        return str(path)
+
+    FUTURE = 4102444800
+    CONTAINER = "^userContextId=2"
+    EMBED = "^partitionKey=%28https%2Cnews.example%29"
+
+    # The default jar is read alone, without a container session or an embed's device cookie
+    def test_the_default_jar_is_not_mixed_with_other_jars(self, im_module, tmp_path):
+        path = self._jar_database(tmp_path / "cookies.sqlite", [
+            ("", "sessionid", "default-session", self.FUTURE, 1),
+            ("", "ig_did", "default-device", self.FUTURE, 1),
+            (self.CONTAINER, "sessionid", "container-session", self.FUTURE, 9),
+            (self.EMBED, "ig_did", "embed-device", self.FUTURE, 9),
+            (self.EMBED, "csrftoken", "embed-csrf", self.FUTURE, 9),
+        ])
+
+        assert im_module.get_firefox_cookie_dict(path) == {"sessionid": "default-session", "ig_did": "default-device"}
+
+    # A container such as Facebook Container's holds the only live session, so that container is read alone
+    def test_a_signed_in_container_is_read_when_the_default_jar_has_no_live_session(self, im_module, tmp_path):
+        path = self._jar_database(tmp_path / "cookies.sqlite", [
+            ("", "sessionid", "expired-session", 1000, 9),
+            ("", "csrftoken", "default-csrf", self.FUTURE, 9),
+            (self.CONTAINER, "sessionid", "container-session", self.FUTURE, 1),
+            (self.CONTAINER, "ds_user_id", "42", self.FUTURE, 1),
+            (self.EMBED, "ig_did", "embed-device", self.FUTURE, 9),
+        ])
+
+        assert im_module.get_firefox_cookie_dict(path) == {"sessionid": "container-session", "ds_user_id": "42"}
+
+    # Of two signed-in containers, the one used last is read
+    def test_the_most_recently_used_container_is_read(self, im_module, tmp_path):
+        path = self._jar_database(tmp_path / "cookies.sqlite", [
+            ("^userContextId=3", "sessionid", "newer", self.FUTURE, 7),
+            ("^userContextId=1", "sessionid", "older", self.FUTURE, 5),
+        ])
+
+        assert im_module.get_firefox_cookie_dict(path) == {"sessionid": "newer"}
+
+    # A container holding the only session, already expired, is reported as expired and not as an empty profile
+    def test_an_expired_container_session_is_reported_as_expired(self, im_module, tmp_path):
+        path = self._jar_database(tmp_path / "cookies.sqlite", [
+            (self.CONTAINER, "sessionid", "expired-session", 1000, 9),
+            (self.CONTAINER, "csrftoken", "container-csrf", self.FUTURE, 9),
+        ])
+
+        with pytest.raises(im_module.CookieImportError, match="its Instagram session expired on"):
+            im_module.get_firefox_cookie_dict(path)
+
+    # Current Firefox has no baseDomain column and stores expiry in milliseconds
+    def test_the_current_firefox_schema_is_read(self, im_module, tmp_path):
+        path = tmp_path / "cookies.sqlite"
+        later = int(time.time() * 1000) + 86400000
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute("CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER)")
+            connection.executemany("INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed) VALUES (?, ?, ?, ?, '/', ?, 1)", [
+                ("", "sessionid", "expired-session", ".instagram.com", later - 2 * 86400000),
+                (self.CONTAINER, "sessionid", "container-session", ".instagram.com", later),
+                (self.CONTAINER, "csrftoken", "container-csrf", "www.instagram.com", later),
+                (self.CONTAINER, "other", "lookalike", "notinstagram.com", later),
+                (self.EMBED, "sessionid", "embed-session", ".instagram.com", later),
+            ])
+
+        assert im_module.get_firefox_cookie_dict(str(path)) == {"sessionid": "container-session", "csrftoken": "container-csrf"}
+        assert im_module.cookie_file_has_instagram_session(str(path), firefox=True) is True
+
+    # A session cookie in an embed's partitioned jar does not mark the profile signed in
+    def test_an_embed_session_does_not_mark_the_profile_signed_in(self, im_module, tmp_path):
+        path = self._jar_database(tmp_path / "cookies.sqlite", [(self.EMBED, "sessionid", "embed-session", self.FUTURE, 1)])
+
+        assert im_module.cookie_file_has_instagram_session(path, firefox=True) is False
+
 
 class TestWindowsFirefoxDiscovery:
     # Builds a Windows home directory under tmp_path and points discovery at it, with real profile enumeration restored
