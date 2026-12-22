@@ -296,6 +296,55 @@ class TestDashboardConfigAndSession:
         assert response.status_code == 200
         assert im_module.TARGET_USERNAMES == ["alice.target"]
 
+    # Adding/removing targets, updating settings, and setting session persist in place to the active .conf file
+    def test_dashboard_mutations_auto_persist_to_active_config(self, im_module, monkeypatch, tmp_path):
+        cfg_file = tmp_path / "instagram_monitor.conf"
+        cfg_file.write_text(
+            "# User comment kept intact\n"
+            'SESSION_USERNAME = "old_session"\n'
+            "SKIP_SESSION = True\n"
+            "INSTA_CHECK_INTERVAL = 5400  # 1.5 hours\n"
+            'TARGET_USERNAMES = ["alice.target"]\n'
+            'SMTP_PASSWORD = "your_smtp_password"\n',
+            encoding="utf-8",
+        )
+        client = _dashboard_client(im_module, monkeypatch)
+        monkeypatch.setattr(im_module, "CLI_CONFIG_PATH", str(cfg_file))
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_DATA", {"targets": {"alice.target": {}}})
+        monkeypatch.setattr(im_module, "TARGET_USERNAMES", ["alice.target"])
+        monkeypatch.setattr(im_module, "SESSION_USERNAME", "old_session")
+        monkeypatch.setattr(im_module, "SKIP_SESSION", True)
+        monkeypatch.setattr(im_module, "INSTA_CHECK_INTERVAL", 5400)
+        monkeypatch.setattr(im_module, "CACHE_FOLLOWER_AVATARS", False)
+        monkeypatch.setattr(im_module, "SMTP_PASSWORD", "your_smtp_password")
+        monkeypatch.setattr(im_module, "log_activity", lambda *args, **kwargs: None)
+        monkeypatch.setattr(im_module, "print_cur_ts", lambda *args, **kwargs: None)
+        monkeypatch.setattr(im_module, "stop_monitoring_for_target", lambda username: True)
+
+        assert client.post("/api/targets", json={"username": "bob.target"}).status_code == 200
+        parsed = im_module.parse_config_content(cfg_file.read_text(encoding="utf-8"))
+        assert parsed["TARGET_USERNAMES"] == ["alice.target", "bob.target"]
+
+        assert client.delete("/api/targets/alice.target", headers={"Content-Type": "application/json"}).status_code == 200
+        parsed = im_module.parse_config_content(cfg_file.read_text(encoding="utf-8"))
+        assert parsed["TARGET_USERNAMES"] == ["bob.target"]
+
+        assert client.post(
+            "/api/settings",
+            json={"check_interval": 3600, "cache_follower_avatars": True, "smtp_password": "secret-not-in-conf"},
+        ).status_code == 200
+        assert client.post("/api/session", json={"username": "new_session", "method": "saved"}).status_code == 200
+
+        text = cfg_file.read_text(encoding="utf-8")
+        parsed = im_module.parse_config_content(text)
+        assert "# User comment kept intact" in text
+        assert "# 1.5 hours" in text
+        assert parsed["INSTA_CHECK_INTERVAL"] == 3600
+        assert parsed["CACHE_FOLLOWER_AVATARS"] is True
+        assert parsed["SESSION_USERNAME"] == "new_session"
+        assert parsed["SKIP_SESSION"] is False
+        assert "secret-not-in-conf" not in text
+
     # Session POST updates the configured username and switches out of anonymous mode
     def test_session_post_sets_username(self, im_module, monkeypatch):
         client = _dashboard_client(im_module, monkeypatch)
@@ -967,3 +1016,114 @@ class TestDashboardIdentityValidation:
 
         assert client.post("/api/settings", json={"http_backend": "requests"}).status_code == 200
         assert im_module.HTTP_BACKEND == "requests"
+
+
+class TestDashboardExposureGalleryAndHistory:
+    # Status payload exposes a sanitized exposure summary without account names or file paths
+    def test_status_includes_sanitized_exposure_summary(self, im_module, monkeypatch):
+        client = _dashboard_client(im_module, monkeypatch)
+        monkeypatch.setattr(im_module, "IDENTITY_BUDGET_PER_DAY", 1500)
+        monkeypatch.setattr(im_module, "CIRCUIT_BREAKER", True)
+        monkeypatch.setattr(im_module, "exposure_snapshot", lambda: {"date": "2026-12-14", "identities": 325, "failures": {"network": 2}, "breaker": None})
+        monkeypatch.setattr(im_module, "circuit_breaker_state", lambda: None)
+
+        response = client.get("/api/status")
+        assert response.status_code == 200
+        exposure = response.get_json()["exposure"]
+        assert exposure["available"] is True
+        assert exposure["identities"] == 325
+        assert exposure["budget"] == 1500
+        assert exposure["remaining"] == 1175
+        assert exposure["failures_total"] == 2
+        assert exposure["breaker_tripped"] is False
+        assert "path" not in str(exposure).lower()
+
+    # Media gallery lists only registered opaque /media/<token> URLs for a configured target
+    def test_media_gallery_lists_and_serves_downloaded_media(self, im_module, monkeypatch, tmp_path):
+        client = _dashboard_client(im_module, monkeypatch)
+        monkeypatch.setattr(im_module, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_MEDIA_FILES", {})
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_DATA", {"targets": {"alice": {}}, "activities": []})
+
+        images_dir = tmp_path / "images"
+        videos_dir = tmp_path / "videos"
+        images_dir.mkdir()
+        videos_dir.mkdir()
+        (images_dir / "instagram_alice_story_20261214_100000.jpg").write_bytes(b"story-img")
+        (images_dir / "instagram_alice_profile_pic.jpg").write_bytes(b"avatar-img")
+        (images_dir / "instagram_alice_profile_pic_tmp.jpg").write_bytes(b"skip-tmp")
+        (videos_dir / "instagram_alice_reel_20261214_110000.mp4").write_bytes(b"reel-vid")
+        (images_dir / "instagram_other_story_20261214_120000.jpg").write_bytes(b"other-user")
+
+        all_resp = client.get("/api/media-gallery/alice")
+        assert all_resp.status_code == 200
+        payload = all_resp.get_json()
+        assert payload["success"] is True
+        assert payload["total"] == 3
+        kinds = {item["kind"] for item in payload["items"]}
+        assert kinds == {"story", "profile_pic", "reel"}
+        for item in payload["items"]:
+            assert item["url"].startswith("/media/")
+            assert str(tmp_path) not in str(item)
+
+        story_only = client.get("/api/media-gallery/alice?kind=story")
+        assert story_only.status_code == 200
+        story_items = story_only.get_json()["items"]
+        assert len(story_items) == 1
+        media_resp = client.get(story_items[0]["url"])
+        assert media_resp.status_code == 200
+        assert media_resp.data == b"story-img"
+
+        assert client.get("/api/media-gallery/alice?kind=bogus").status_code == 400
+        assert client.get("/api/media-gallery/unknown").status_code == 404
+
+    # Persisted history merges CSV and log change events with filtering, masking and pagination
+    def test_persisted_history_reads_csv_and_logs_with_filters(self, im_module, monkeypatch, tmp_path):
+        client = _dashboard_client(im_module, monkeypatch)
+        monkeypatch.setattr(im_module, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(im_module, "CSV_FILE", "history.csv")
+        monkeypatch.setattr(im_module, "PRIVACY_SUBSTITUTIONS", [("alice", "MASKED_USER")])
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_DATA", {"targets": {"alice": {}}, "activities": []})
+
+        csvs_dir = tmp_path / "csvs"
+        logs_dir = tmp_path / "logs"
+        csvs_dir.mkdir()
+        logs_dir.mkdir()
+        (csvs_dir / "history.csv").write_text(
+            '"Date","Type","Old","New"\n'
+            '"2026-12-14 10:00:00","Bio","old bio","new bio"\n'
+            '"2026-12-14 11:00:00","Followers","100","105"\n',
+            encoding="utf-8",
+        )
+        (logs_dir / "instagram_monitor.log").write_text(
+            "* User alice has 2 story items:\n"
+            "Timestamp: Mon 14 Dec 2026, 12:00:00 (elapsed: 5 seconds)\n",
+            encoding="utf-8",
+        )
+
+        resp = client.get("/api/history?target=alice")
+        assert resp.status_code == 200
+        history = resp.get_json()["history"]
+        assert history["total"] == 3
+        assert all(item["target"] == "MASKED_USER" for item in history["items"])
+        assert all("alice" not in item["message"] for item in history["items"])
+        assert str(tmp_path) not in str(history)
+
+        filtered = client.get("/api/history?target=alice&type=stories")
+        assert filtered.status_code == 200
+        f_items = filtered.get_json()["history"]["items"]
+        assert len(f_items) == 1
+        assert "story items" in f_items[0]["message"]
+
+        searched = client.get("/api/history?q=new+bio")
+        assert searched.status_code == 200
+        assert searched.get_json()["history"]["total"] == 1
+
+        paged = client.get("/api/history?offset=0&limit=2")
+        assert paged.status_code == 200
+        p_hist = paged.get_json()["history"]
+        assert len(p_hist["items"]) == 2
+        assert p_hist["has_more"] is True
+
+        assert client.get("/api/history?type=invalid").status_code == 400
+        assert client.get("/api/history?target=missing_user").status_code == 404

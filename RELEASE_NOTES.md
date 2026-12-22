@@ -2,6 +2,19 @@
 
 This is a high-level summary of the most important changes.
 
+# Unreleased
+
+**Features and improvements**:
+
+- **IMPROVE:** **Web Dashboard redesign with Dark/Light themes and Account Health bar** - Refreshed the local Web Dashboard layout, typography, cards, responsive behavior and theme toggle, and added an account-safety bar displaying sanitized daily identity usage, failure counts and circuit-breaker status. See [Web Dashboard](https://misiektoja.github.io/instagram_monitor/view-modes/#web-dashboard)
+- **NEW:** **Searchable, paginated Follow Analysis and CSV export in Web Dashboard** - Browse **Mutual**, **Not Following Back** and **Fans** lists offline with instant search, pagination beyond the initial page and one-click formula-safe CSV export via `/api/follow-analysis/<username>/export.csv`
+- **NEW:** **Saved Disk History and Local Media Gallery in Web Dashboard** - Added a **Saved History** tab inside Activity Log (`/api/history`) that reads persisted CSV and log events across restarts, plus a per-target **Media Gallery** (`/api/media-gallery/<username>`) serving downloaded images and videos through opaque `/media/<token>` URLs with a local lightbox and video player
+- **NEW:** **Follow Timeline and Watchlist Alerts in Web Dashboard** - Added a persistent per-target and unified **Follow Timeline** (`/api/follow-timeline/<username>`, `/api/follow-timeline-all`) recording when handles were first seen, added, removed or re-followed (with partial-snapshot filtering and per-handle lifecycle modal), plus a persistent **Watchlist** (`/api/watchlist`) that alerts via dashboard, browser notifications, email and webhooks when a monitored target follows, unfollows, tags or mentions a watched account
+- **NEW:** **Follow Changes Inspector, Baseline Cutoff, Live Download Progress and Historical Trends** - Added per-target `[+N]` / `[-M]` delta pills with hover preview and full **Follow Changes** modal (`/api/follow-changes/<username>`, `/api/follow-changes/<username>/cutoff`) showing reciprocal other-side status and absence-based likely unfollows across partial REST scans, live percentage progress bars while downloading follow lists, and an offline **Historical Trends** SVG chart modal (`/api/trends/<username>`)
+- **NEW:** **Offline Read-Only Dashboard (`--web-dashboard-offline`) and Safety Presets** - Inspect saved timelines, analyses, history, trends and downloaded media in the Web Dashboard with zero Instagram requests (start/recheck/session routes locked with HTTP 403), plus one-click **Account Safety Presets** (**Ultra Safe**, **Balanced**, **Frequent**) in Settings
+- **IMPROVE:** **REST follow-list deduplication and auto-persisted Web UI config** - Deduplicated repeated usernames returned by Instagram REST pagination in baseline saves and shrinking-baseline guards, and persisted Web UI target/settings updates back to the active config file (excluding secrets)
+- **NEW:** **Optional one-time follower avatar caching (`CACHE_FOLLOWER_AVATARS`)** - When enabled in configuration or Web Dashboard Settings, caches the first profile picture URL returned on REST follower/following pages locally in `avatars/` without extra Instagram API requests and serves cached avatars via opaque `/media/<token>` URLs across Follow Analysis, Timeline and Watchlist
+
 # Changes in 4.2.2 (14 Dec 2026)
 
 Version **4.2.2** reports a session that Instagram **no longer accepts** as an expired session, instead of an unexpected error or a network problem. The **Firefox import** no longer mixes the cookies of Firefox containers and of Instagram posts embedded in other sites. The **Docker image** now runs on **Debian 13**. The startup summary shows the **session mode** near the top, in colour.

@@ -297,6 +297,112 @@ class TestFollowAnalysisDashboard:
         assert "renderFollowAnalysis(data.analysis)" in template
         assert "renderFollowAnalysis(username" not in template
 
+    # Query params enable full pagination and search across categories without breaking default bounds
+    def test_paginated_and_searchable_follow_analysis_endpoint(self, im_module, monkeypatch, tmp_path):
+        monkeypatch.setattr(im_module, "OUTPUT_DIR", str(tmp_path), raising=False)
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_DATA", {"targets": {"alice": {}}, "activities": []})
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_TEMPLATE_DIR", str(Path(__file__).resolve().parents[1] / "templates"))
+        followers_file, followings_file = im_module.get_follow_list_paths("alice")
+        _write_list(followers_file, [f"fan_{i:04d}" for i in range(600)] + ["mutual_alice", "mutual_bob"])
+        _write_list(followings_file, ["mutual_alice", "mutual_bob", "only_out_1"])
+        app = im_module.create_web_dashboard_app()
+        client = app.test_client()
+
+        page_two = client.get("/api/follow-analysis/alice?category=fans&offset=500&limit=50")
+        assert page_two.status_code == 200
+        a_page = page_two.get_json()["analysis"]
+        assert a_page["total"] == 600
+        assert len(a_page["items"]) == 50
+        assert a_page["items"][0] == "fan_0500"
+        assert a_page["has_more"] is True
+
+        mutual_resp = client.get("/api/follow-analysis/alice?category=mutual&q=bob")
+        assert mutual_resp.status_code == 200
+        a_mut = mutual_resp.get_json()["analysis"]
+        assert a_mut["items"] == ["mutual_bob"]
+        assert a_mut["total"] == 1
+        assert a_mut["category_total"] == 2
+
+        bad_cat = client.get("/api/follow-analysis/alice?category=invalid")
+        assert bad_cat.status_code == 400
+        bad_limit = client.get("/api/follow-analysis/alice?category=fans&limit=99999")
+        assert bad_limit.status_code == 400
+
+    # Search matches against masked display identities when privacy substitutions are active
+    def test_search_respects_privacy_substitutions(self, im_module, monkeypatch, tmp_path):
+        monkeypatch.setattr(im_module, "OUTPUT_DIR", str(tmp_path), raising=False)
+        monkeypatch.setattr(im_module, "PRIVACY_SUBSTITUTIONS", [("secret_user", "alias_person")], raising=False)
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_DATA", {"targets": {"alice": {}}, "activities": []})
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_TEMPLATE_DIR", str(Path(__file__).resolve().parents[1] / "templates"))
+        followers_file, followings_file = im_module.get_follow_list_paths("alice")
+        _write_list(followers_file, ["secret_user", "public_fan"])
+        _write_list(followings_file, [])
+        client = im_module.create_web_dashboard_app().test_client()
+
+        raw_search = client.get("/api/follow-analysis/alice?category=fans&q=secret")
+        assert raw_search.status_code == 200
+        assert raw_search.get_json()["analysis"]["items"] == []
+
+        masked_search = client.get("/api/follow-analysis/alice?category=fans&q=alias")
+        assert masked_search.status_code == 200
+        assert masked_search.get_json()["analysis"]["items"] == ["alias_person"]
+
+    # CSV export returns all categories with privacy substitutions and formula-injection escaping
+    def test_export_csv_endpoint_returns_complete_sanitized_csv(self, im_module, monkeypatch, tmp_path):
+        monkeypatch.setattr(im_module, "OUTPUT_DIR", str(tmp_path), raising=False)
+        monkeypatch.setattr(im_module, "PRIVACY_SUBSTITUTIONS", [("erin", "=EVIL_MASK")], raising=False)
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_DATA", {"targets": {"alice": {}}, "activities": []})
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_TEMPLATE_DIR", str(Path(__file__).resolve().parents[1] / "templates"))
+        followers_file, followings_file = im_module.get_follow_list_paths("alice")
+        _write_list(followers_file, ["bob", "carol"])
+        _write_list(followings_file, ["carol", "erin"])
+        client = im_module.create_web_dashboard_app().test_client()
+
+        resp = client.get("/api/follow-analysis/alice/export.csv")
+        assert resp.status_code == 200
+        assert resp.mimetype == "text/csv"
+        assert "follow_analysis_alice.csv" in resp.headers.get("Content-Disposition", "")
+        text = resp.get_data(as_text=True)
+        assert text.startswith("\ufeffCategory,Username,Profile URL\n")
+        assert "Mutual,carol,https://www.instagram.com/carol/\n" in text
+        assert "Not Following Back,'=EVIL_MASK,https://www.instagram.com/=EVIL_MASK/\n" in text
+        assert "Fan,bob,https://www.instagram.com/bob/\n" in text
+        assert "erin" not in text
+
+        missing = client.get("/api/follow-analysis/ghost/export.csv")
+        assert missing.status_code == 404
+
+    # Accumulated scope unions handles across partial REST snapshots and includes seen dates in JSON and CSV
+    def test_accumulated_scope_unions_partial_snapshots_with_dates(self, im_module, monkeypatch, tmp_path):
+        monkeypatch.setattr(im_module, "OUTPUT_DIR", str(tmp_path), raising=False)
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_DATA", {"targets": {"alice": {}}, "activities": []})
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_TEMPLATE_DIR", str(Path(__file__).resolve().parents[1] / "templates"))
+        followers_file, followings_file = im_module.get_follow_list_paths("alice")
+        _write_list(followers_file, ["bob", "carol"], count=100)
+        _write_list(followings_file, ["carol", "erin"], count=100)
+        tl_path = im_module._follow_timeline_path("alice")
+        im_module.record_follow_timeline_snapshot(tl_path, "followers", ["bob", "old_fan"], reported_count=100, timestamp_iso="2026-12-10T10:00:00+00:00")
+        im_module.record_follow_timeline_snapshot(tl_path, "followers", ["bob", "carol"], reported_count=100, timestamp_iso="2026-12-11T10:00:00+00:00")
+        im_module.record_follow_timeline_snapshot(tl_path, "followings", ["carol", "old_out"], reported_count=100, timestamp_iso="2026-12-10T10:00:00+00:00")
+        im_module.record_follow_timeline_snapshot(tl_path, "followings", ["carol", "erin"], reported_count=100, timestamp_iso="2026-12-11T10:00:00+00:00")
+
+        client = im_module.create_web_dashboard_app().test_client()
+        resp = client.get("/api/follow-analysis/alice?category=fans&scope=accumulated")
+        assert resp.status_code == 200
+        a = resp.get_json()["analysis"]
+        assert a["followers_fetched"] == 3
+        assert a["followings_fetched"] == 3
+        assert a["items"] == ["bob", "old_fan"]
+        assert a["item_dates"]["old_fan"]["first_seen"] == "2026-12-10T10:00:00+00:00"
+
+        csv_resp = client.get("/api/follow-analysis/alice/export.csv?scope=accumulated")
+        assert csv_resp.status_code == 200
+        csv_text = csv_resp.get_data(as_text=True)
+        assert "Category,Username,Profile URL,First Seen,Last Seen\n" in csv_text
+        assert "old_fan" in csv_text
+        assert "old_out" in csv_text
+        assert client.get("/api/follow-analysis/alice?scope=bad").status_code == 400
+
 
 class TestRunFollowAnalysis:
     def test_prints_analysis_and_returns_zero(self, im_module, monkeypatch, tmp_path, capsys):
