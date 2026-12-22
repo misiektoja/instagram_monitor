@@ -97,6 +97,7 @@ installed copy of the package.
 | `test_packaging.py` | Wheel contents, an install that consults no package index and ignores the caller's `PYTHONPATH`, installed console help/version, config generation, the curl_cffi version cap and CI coverage of every declared Python version |
 | `test_browser_e2e.py` | Real Chromium rendering, navigation, target creation and HTTPS proxy certificate checks against local servers |
 | `test_moved_private_settings.py` | Kept credentials across dotenv destination changes and startup error handling |
+| `test_timeline_and_watchlist.py` | Persistent Follow Timeline lifecycle tracking (`first_seen`, `added`, `removed`, `re_added`, partial-snapshot filtering) and Watchlist CRUD, live presence and interaction alerts |
 
 ## Conventions
 

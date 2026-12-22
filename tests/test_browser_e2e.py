@@ -540,3 +540,106 @@ def test_browser_import_marks_signed_in_profiles_in_chromium(dashboard_server, i
 
         assert page_errors == []
         browser.close()
+
+
+# Verifies theme toggle, exposure bar, searchable/paginated follow analysis, media gallery and saved history in Chromium
+@pytest.mark.e2e
+def test_upgraded_dashboard_features_in_chromium(dashboard_server, im_module, monkeypatch, tmp_path):
+    monkeypatch.setattr(im_module, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(im_module, "CSV_FILE", "history.csv")
+    monkeypatch.setattr(im_module, "IDENTITY_BUDGET_PER_DAY", 2000)
+    monkeypatch.setattr(im_module, "WEB_DASHBOARD_MEDIA_FILES", {})
+    monkeypatch.setattr(im_module, "exposure_snapshot", lambda: {"date": "2026-12-14", "identities": 450, "failures": {}, "breaker": None})
+    monkeypatch.setattr(im_module, "circuit_breaker_state", lambda: None)
+
+    json_dir = tmp_path / "json"
+    images_dir = tmp_path / "images"
+    csvs_dir = tmp_path / "csvs"
+    json_dir.mkdir()
+    images_dir.mkdir()
+    csvs_dir.mkdir()
+
+    # Seed > 100 handles to exercise Load More pagination, tab switching and search
+    followers = [f"fan_{i:03d}" for i in range(115)] + ["mutual_friend"]
+    followings = ["mutual_friend", "only_following_alpha", "only_following_beta"]
+    (json_dir / "instagram_target.user_followers.json").write_text(f'[{len(followers)}, {__import__("json").dumps(followers)}]', encoding="utf-8")
+    (json_dir / "instagram_target.user_followings.json").write_text(f'[{len(followings)}, {__import__("json").dumps(followings)}]', encoding="utf-8")
+    (images_dir / "instagram_target.user_story_20261214_100000.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+    (csvs_dir / "history.csv").write_text(
+        '"Date","Type","Old","New"\n'
+        '"2026-12-14 09:00:00","Followers","10","11"\n',
+        encoding="utf-8",
+    )
+
+    page_errors = []
+    with playwright_sync.sync_playwright() as playwright:
+        browser = launch_chromium(playwright)
+        page = browser.new_page()
+        page.set_default_timeout(5000)
+        page.on("pageerror", lambda error: page_errors.append(str(error)))
+        page.goto(dashboard_server, wait_until="domcontentloaded")
+
+        # Exposure health bar renders sanitized counts from /api/status
+        playwright_sync.expect(page.locator("#exposure-identities")).to_contain_text("450")
+        playwright_sync.expect(page.locator("#exposure-breaker-badge")).to_have_text("Armed")
+
+        # Theme toggle switches to light mode and persists in localStorage
+        page.locator("#theme-toggle-btn").click()
+        assert page.evaluate("() => document.documentElement.getAttribute('data-theme')") == "light"
+        assert page.evaluate("() => localStorage.getItem('ig_monitor_theme')") == "light"
+
+        # Follow Analysis defaults to Accumulated scope, supports scope switching, tabs, search, Load More and CSV export
+        page.locator('#dashboard-targets-simple-body button[title="Follow analysis"]').click()
+        playwright_sync.expect(page.locator("#modal-follow-analysis")).to_be_visible()
+        playwright_sync.expect(page.locator("#follow-analysis-export-btn")).to_have_attribute("href", "/api/follow-analysis/target.user/export.csv?scope=accumulated")
+        playwright_sync.expect(page.locator("#follow-analysis-body")).to_contain_text("only_following_alpha")
+        page.locator("#analysis-scope-latest").click()
+        playwright_sync.expect(page.locator("#follow-analysis-export-btn")).to_have_attribute("href", "/api/follow-analysis/target.user/export.csv?scope=latest")
+        page.locator("#analysis-scope-accumulated").click()
+
+        page.locator("#follow-analysis-body").get_by_role("button", name=re.compile(r"^Fans \(115\)$")).click()
+        playwright_sync.expect(page.locator("#follow-analysis-load-more")).to_be_visible()
+        page.locator("#follow-analysis-load-more").click()
+        playwright_sync.expect(page.locator("#follow-analysis-body")).to_contain_text("fan_114")
+
+        page.locator("#follow-analysis-search").fill("fan_110")
+        playwright_sync.expect(page.locator("#follow-analysis-body")).to_contain_text("Showing 1 of 1 handles")
+        page.keyboard.press("Escape")
+        playwright_sync.expect(page.locator("#modal-follow-analysis")).to_be_hidden()
+
+        # Media Gallery lists local downloaded media through /media/<token>
+        page.locator('#dashboard-targets-simple-body button[title="Media gallery"]').click()
+        playwright_sync.expect(page.locator("#modal-media-gallery")).to_be_visible()
+        playwright_sync.expect(page.locator("#media-gallery-body .gallery-card")).to_have_count(1)
+        page.keyboard.press("Escape")
+        playwright_sync.expect(page.locator("#modal-media-gallery")).to_be_hidden()
+
+        # Activity Log Saved History tab loads persisted CSV entries from disk
+        page.locator('[data-page="activity"]').click()
+        page.locator("#activity-tab-history").click()
+        playwright_sync.expect(page.locator("#persisted-history-feed")).to_contain_text("Followers: 10 -> 11")
+
+        # Follow Timeline page renders seeded handles and opens the per-handle Lifecycle modal
+        page.locator('[data-page="timeline"]').click()
+        playwright_sync.expect(page.locator("#page-timeline")).to_have_class(re.compile(r"\bactive\b"))
+        playwright_sync.expect(page.locator("#timeline-events-feed")).to_contain_text("@mutual_friend")
+        page.locator("#timeline-search-input").fill("mutual_friend")
+        playwright_sync.expect(page.locator("#timeline-events-feed")).to_contain_text("First Seen")
+        page.locator('#timeline-events-feed button[data-handle="mutual_friend"]').first.click()
+        playwright_sync.expect(page.locator("#modal-handle-timeline")).to_be_visible()
+        playwright_sync.expect(page.locator("#handle-timeline-body")).to_contain_text("As Follower")
+        page.keyboard.press("Escape")
+        playwright_sync.expect(page.locator("#modal-handle-timeline")).to_be_hidden()
+
+        # Watchlist page adds a profile, shows live cross-target match badges and allows removal
+        page.locator('[data-page="watchlist"]').click()
+        playwright_sync.expect(page.locator("#page-watchlist")).to_have_class(re.compile(r"\bactive\b"))
+        page.locator("#watchlist-add-username").fill("mutual_friend")
+        page.locator("#watchlist-add-note").fill("Close contact")
+        page.locator("#watchlist-add-btn").click()
+        playwright_sync.expect(page.locator("#watchlist-profiles-container")).to_contain_text("@mutual_friend")
+        playwright_sync.expect(page.locator("#watchlist-profiles-container")).to_contain_text("Follows @target.user")
+        playwright_sync.expect(page.locator("#watchlist-profiles-container")).to_contain_text("Followed by @target.user")
+
+        assert page_errors == []
+        browser.close()

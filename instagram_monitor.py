@@ -291,6 +291,11 @@ FOLLOWERS_CHURN_DETECTION = False
 # Includes new follows, unfollows and count changes
 SKIP_FOLLOW_CHANGES = False
 
+# Whether to cache the first profile picture seen for each discovered follower/following handle
+# Uses the CDN profile_pic_url already returned by REST list responses without extra Instagram API calls
+# Existing cached avatars are never re-downloaded
+CACHE_FOLLOWER_AVATARS = False
+
 # ----------------------------
 # Request Behavior
 # ----------------------------
@@ -851,6 +856,7 @@ FETCH_REELS = False
 DETECT_COLLAB_POSTS = True
 FOLLOWERS_CHURN_DETECTION = False
 SKIP_FOLLOW_CHANGES = False
+CACHE_FOLLOWER_AVATARS = False
 BE_HUMAN = False
 DAILY_HUMAN_HITS = 0
 MY_HASHTAGS = []
@@ -919,6 +925,7 @@ MULTI_TARGET_STAGGER_JITTER = 0
 MULTI_TARGET_SERIALIZE_HTTP = False
 DASHBOARD_ENABLED = False
 WEB_DASHBOARD_ENABLED = False
+WEB_DASHBOARD_OFFLINE_ONLY = False
 WEB_DASHBOARD_PORT = 8000
 WEB_DASHBOARD_HOST = '127.0.0.1'
 WEB_DASHBOARD_ALLOWED_HOSTS = []
@@ -1255,6 +1262,22 @@ PROXY_REFRESH_VERSION = 0
 PROXY_REFRESH_LOCK = threading.Lock()
 FOLLOW_ANALYSIS_LIST_LIMIT = 500
 FOLLOW_ANALYSIS_SNAPSHOT_SKEW_WARNING_SECONDS = 3600
+FOLLOW_TIMELINE_LOCK = threading.Lock()
+CONFIG_PERSIST_LOCK = threading.Lock()
+DASHBOARD_STATE_LOCK = threading.Lock()
+DASHBOARD_STATE_FILENAME = "instagram_monitor_dashboard_state.json"
+_DASHBOARD_FOLLOW_CHANGES_CACHE: Dict[str, Any] = {}
+FOLLOW_TIMELINE_MAX_EVENTS_PER_HANDLE = 50
+FOLLOW_TIMELINE_PARTIAL_CONFIRM_STREAK = 3
+WATCHLIST_LOCK = threading.Lock()
+WATCHLIST_MAX_HITS = 500
+WATCHLIST_FILENAME = "instagram_monitor_watchlist.json"
+AVATAR_CACHE_LOCK = threading.Lock()
+AVATAR_CACHE_QUEUE: List[Tuple[str, str]] = []
+AVATAR_CACHE_PENDING: set[str] = set()
+AVATAR_CACHE_WORKER_RUNNING = False
+AVATAR_CACHE_MAX_QUEUE = 5000
+AVATAR_CACHE_DOWNLOAD_DELAY = 0.15
 
 
 # Splits 'value  # comment' into ('value', '# comment'), ignoring # inside quotes
@@ -1609,6 +1632,82 @@ def write_config_file(destination, content: str, redact_secrets=False):
             temporary_path.unlink()
 
     return {"path": str(destination_path), "backup_path": str(backup_path) if backup_path is not None else None}
+
+
+# Persists non-sensitive dashboard changes in place to the active .conf file without overwriting comments or secrets
+def persist_active_config_updates(updates: Dict[str, Any]) -> bool:
+    config_path_raw = CLI_CONFIG_PATH
+    if not config_path_raw or str(config_path_raw).strip().lower() == "none":
+        return False
+    config_path = os.path.abspath(os.path.expanduser(str(config_path_raw).strip()))
+    if not config_path.casefold().endswith(".conf") or not os.path.isfile(config_path):
+        return False
+
+    allowed = config_allowed_names()
+    safe_updates = {
+        key: value
+        for key, value in updates.items()
+        if key in allowed and key not in SENSITIVE_CONFIG_KEYS
+    }
+    if not safe_updates:
+        return False
+
+    assign_re = re.compile(r"^([A-Z][A-Z0-9_]*)\s*=\s*(.*)$")
+    with CONFIG_PERSIST_LOCK:
+        try:
+            original_text = Path(config_path).read_text(encoding="utf-8")
+            remaining = dict(safe_updates)
+            out_lines: List[str] = []
+            for line in original_text.splitlines():
+                m = assign_re.match(line)
+                if m and m.group(1) in remaining:
+                    var = m.group(1)
+                    rhs = m.group(2)
+                    expr, comment = _split_inline_comment_preserving_strings(rhs)
+                    expr_stripped = expr.strip()
+                    if expr_stripped.endswith(("{", "[", "(")) and not any(c in expr_stripped for c in ("}", "]", ")")):
+                        out_lines.append(line)
+                        continue
+                    prefer_double = expr_stripped.startswith('"') or not expr_stripped.startswith("'")
+                    new_expr = _format_config_value(remaining[var], prefer_double_quotes=prefer_double)
+                    new_line = f"{var} = {new_expr}"
+                    if comment:
+                        new_line = f"{new_line}  {comment}"
+                    out_lines.append(new_line)
+                    del remaining[var]
+                else:
+                    out_lines.append(line)
+
+            for var, val in remaining.items():
+                out_lines.append(f"{var} = {_format_config_value(val, prefer_double_quotes=True)}")
+
+            updated_text = "\n".join(out_lines) + "\n"
+            validate_config_content(updated_text, config_path)
+
+            temporary_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="\n",
+                    prefix=f".{os.path.basename(config_path)}.",
+                    suffix=".tmp",
+                    dir=os.path.dirname(config_path),
+                    delete=False,
+                ) as handle:
+                    temporary_path = handle.name
+                    handle.write(updated_text)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary_path, config_path)
+                temporary_path = None
+            finally:
+                if temporary_path and os.path.exists(temporary_path):
+                    os.remove(temporary_path)
+            return True
+        except Exception as e:
+            debug_print("Auto-persist config update", error=sanitize_dashboard_error_text(e))
+            return False
 
 
 # Raised when an existing config is kept because nobody could confirm replacing it
@@ -2993,11 +3092,12 @@ except ImportError:
     RICH_AVAILABLE = False
 
 try:
-    from flask import Flask, render_template, jsonify, request as flask_request, send_from_directory  # type: ignore
+    from flask import Flask, Response as FlaskResponse, render_template, jsonify, request as flask_request, send_from_directory  # type: ignore
     import jinja2
     FLASK_AVAILABLE = True
 except ImportError:
     Flask = None  # type: ignore
+    FlaskResponse = None  # type: ignore
     render_template = None  # type: ignore
     jsonify = None  # type: ignore
     flask_request = None  # type: ignore
@@ -3496,6 +3596,11 @@ def create_web_dashboard_app():
                 # Keep output best-effort; don't break dashboard on edge cases
                 pass
 
+            # Attach sanitized exposure and account-safety summary (never exposes account names or file paths)
+            data['exposure'] = get_dashboard_exposure_summary()
+            data['watchlist_hits_count'] = get_watchlist_hits_count()
+            data['offline_only'] = bool(WEB_DASHBOARD_OFFLINE_ONLY)
+
             # Substitute values but preserve real username keys; add display_name for UI
             if 'targets' in data:
                 raw_targets = data.pop('targets')  # remove before substituting data
@@ -3505,6 +3610,12 @@ def create_web_dashboard_app():
                     if isinstance(t_data, dict):
                         substituted_t_data = apply_privacy_substitutions(t_data)
                         substituted_t_data['display_name'] = apply_privacy_substitutions(username)
+                        avatar_url = get_cached_avatar_url(username)
+                        if avatar_url:
+                            substituted_t_data['avatar_url'] = avatar_url
+                        follow_changes = _get_cached_follow_changes_summary(username, is_multi=len(raw_targets) > 1)
+                        if follow_changes:
+                            substituted_t_data['follow_changes'] = follow_changes
                     else:
                         # Non-dict target payload: pass through unchanged, can't attach display_name
                         substituted_t_data = t_data
@@ -3514,7 +3625,7 @@ def create_web_dashboard_app():
                 data = apply_privacy_substitutions(data)
             return jsonify(data)  # type: ignore
 
-    # Returns bounded follow analysis for a configured dashboard target without exposing local paths
+    # Returns bounded or paginated follow analysis for a configured dashboard target without exposing local paths
     @app.route('/api/follow-analysis/<username>')
     def api_follow_analysis(username):  # type: ignore
         try:
@@ -3527,6 +3638,46 @@ def create_web_dashboard_app():
             configured_targets = set(WEB_DASHBOARD_DATA.get('targets', {}))
         if user not in configured_targets:
             return jsonify({'success': False, 'error': 'Target is not configured'}), 404  # type: ignore
+
+        raw_category = flask_request.args.get('category')  # type: ignore[union-attr]
+        raw_query = flask_request.args.get('q')  # type: ignore[union-attr]
+        raw_offset = flask_request.args.get('offset')  # type: ignore[union-attr]
+        raw_limit = flask_request.args.get('limit')  # type: ignore[union-attr]
+        raw_scope = flask_request.args.get('scope')  # type: ignore[union-attr]
+        has_query_params = any(v is not None for v in (raw_category, raw_query, raw_offset, raw_limit, raw_scope))
+
+        if has_query_params:
+            category = (raw_category or 'not_following_back').strip().casefold()
+            if category not in ('mutual', 'not_following_back', 'fans'):
+                return jsonify({'success': False, 'error': "'category' must be 'mutual', 'not_following_back' or 'fans'"}), 400  # type: ignore
+            scope = (raw_scope or 'latest').strip().casefold()
+            if scope not in ('latest', 'accumulated'):
+                return jsonify({'success': False, 'error': "'scope' must be 'latest' or 'accumulated'"}), 400  # type: ignore
+            try:
+                offset = int(raw_offset) if raw_offset is not None and raw_offset != '' else 0
+                limit = int(raw_limit) if raw_limit is not None and raw_limit != '' else 100
+            except ValueError:
+                return jsonify({'success': False, 'error': "'offset' and 'limit' must be integers"}), 400  # type: ignore
+            if offset < 0 or limit < 1 or limit > FOLLOW_ANALYSIS_LIST_LIMIT:
+                return jsonify({'success': False, 'error': f"'offset' must be >= 0 and 'limit' must be between 1 and {FOLLOW_ANALYSIS_LIST_LIMIT}"}), 400  # type: ignore
+            query_text = (raw_query or '').strip()[:100]
+            try:
+                analysis = query_follow_analysis_members(
+                    user,
+                    category=category,
+                    query=query_text,
+                    offset=offset,
+                    limit=limit,
+                    is_multi=len(configured_targets) > 1,
+                    scope=scope,
+                )
+            except Exception as e:
+                debug_print("Follow analysis query", user=user, error=sanitize_dashboard_error_text(e))
+                return jsonify({'success': False, 'error': 'Could not analyze saved follow lists. Check the local debug output for details.'}), 500  # type: ignore
+            private_fields = {'followers_file', 'followings_file', 'searched_directory'}
+            public_analysis = {key: value for key, value in analysis.items() if key not in private_fields}
+            return jsonify({'success': True, 'analysis': apply_privacy_substitutions(public_analysis)})  # type: ignore
+
         try:
             analysis = analyze_follows_for_user(user, is_multi=len(configured_targets) > 1)
         except Exception as e:
@@ -3535,6 +3686,382 @@ def create_web_dashboard_app():
         private_fields = {'followers_file', 'followings_file', 'searched_directory'}
         public_analysis = {key: value for key, value in analysis.items() if key not in private_fields}
         return jsonify({'success': True, 'analysis': apply_privacy_substitutions(public_analysis)})  # type: ignore
+
+    # Exports the complete offline follow analysis for a configured target as a formula-safe UTF-8 CSV
+    @app.route('/api/follow-analysis/<username>/export.csv')
+    def api_follow_analysis_export_csv(username):  # type: ignore
+        assert FlaskResponse is not None
+        try:
+            user = normalize_instagram_username(username)
+        except ValueError as e:
+            # codeql[py/stack-trace-exposure]
+            return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+        with WEB_DASHBOARD_DATA_LOCK:
+            configured_targets = set(WEB_DASHBOARD_DATA.get('targets', {}))
+        if user not in configured_targets:
+            return jsonify({'success': False, 'error': 'Target is not configured'}), 404  # type: ignore
+        raw_scope = (flask_request.args.get('scope') or 'latest').strip().casefold()  # type: ignore[union-attr]
+        if raw_scope not in ('latest', 'accumulated'):
+            return jsonify({'success': False, 'error': "'scope' must be 'latest' or 'accumulated'"}), 400  # type: ignore
+        try:
+            exported = build_follow_analysis_csv(user, is_multi=len(configured_targets) > 1, scope=raw_scope)
+        except Exception as e:
+            debug_print("Follow analysis CSV export", user=user, error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not export follow analysis CSV. Check the local debug output for details.'}), 500  # type: ignore
+        if exported is None:
+            return jsonify({'success': False, 'error': 'Saved follower and following lists are not available for this target.'}), 404  # type: ignore
+        filename, csv_text = exported
+        return FlaskResponse(
+            csv_text,
+            mimetype='text/csv; charset=utf-8',
+            headers={
+                'Content-Disposition': f'attachment; filename="{filename}"',
+                'Cache-Control': 'no-store',
+            },
+        )
+
+    # Lists downloaded local media for a configured target through opaque /media/<token> URLs
+    @app.route('/api/media-gallery/<username>')
+    def api_media_gallery(username):  # type: ignore
+        try:
+            user = normalize_instagram_username(username)
+        except ValueError as e:
+            # codeql[py/stack-trace-exposure]
+            return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+        with WEB_DASHBOARD_DATA_LOCK:
+            configured_targets = set(WEB_DASHBOARD_DATA.get('targets', {}))
+        if user not in configured_targets:
+            return jsonify({'success': False, 'error': 'Target is not configured'}), 404  # type: ignore
+        raw_kind = (flask_request.args.get('kind') or 'all').strip().casefold()  # type: ignore[union-attr]
+        if raw_kind not in ('all', 'story', 'post', 'reel', 'profile_pic', 'collab'):
+            return jsonify({'success': False, 'error': "Invalid 'kind' filter"}), 400  # type: ignore
+        try:
+            items = get_target_media_gallery(user, is_multi=len(configured_targets) > 1, kind_filter=raw_kind)
+        except Exception as e:
+            debug_print("Media gallery", user=user, error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not read downloaded media gallery. Check the local debug output for details.'}), 500  # type: ignore
+        return jsonify({
+            'success': True,
+            'user': apply_privacy_substitutions(user),
+            'items': items,
+            'total': len(items),
+        })  # type: ignore
+
+    # Returns paginated persisted history events read from local CSV and log files without exposing paths
+    @app.route('/api/history')
+    def api_persisted_history():  # type: ignore
+        with WEB_DASHBOARD_DATA_LOCK:
+            configured_targets = sorted(WEB_DASHBOARD_DATA.get('targets', {}).keys())
+        raw_target = (flask_request.args.get('target') or '').strip()  # type: ignore[union-attr]
+        target_filter = ''
+        if raw_target:
+            try:
+                target_filter = normalize_instagram_username(raw_target)
+            except ValueError as e:
+                # codeql[py/stack-trace-exposure]
+                return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+            if target_filter not in configured_targets:
+                return jsonify({'success': False, 'error': 'Target is not configured'}), 404  # type: ignore
+
+        event_type = (flask_request.args.get('type') or 'all').strip().casefold()  # type: ignore[union-attr]
+        if event_type not in ('all', 'followers', 'followings', 'stories', 'posts', 'profile', 'system'):
+            return jsonify({'success': False, 'error': "Invalid 'type' filter"}), 400  # type: ignore
+        raw_offset = flask_request.args.get('offset')  # type: ignore[union-attr]
+        raw_limit = flask_request.args.get('limit')  # type: ignore[union-attr]
+        try:
+            offset = int(raw_offset) if raw_offset is not None and raw_offset != '' else 0
+            limit = int(raw_limit) if raw_limit is not None and raw_limit != '' else 50
+        except ValueError:
+            return jsonify({'success': False, 'error': "'offset' and 'limit' must be integers"}), 400  # type: ignore
+        if offset < 0 or limit < 1 or limit > 200:
+            return jsonify({'success': False, 'error': "'offset' must be >= 0 and 'limit' must be between 1 and 200"}), 400  # type: ignore
+        query_text = (flask_request.args.get('q') or '').strip()[:120]  # type: ignore[union-attr]
+        try:
+            history = get_persisted_history(
+                configured_targets,
+                target_filter=target_filter,
+                event_type=event_type,
+                query=query_text,
+                offset=offset,
+                limit=limit,
+            )
+        except Exception as e:
+            debug_print("Persisted history", error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not read persisted history. Check the local debug output for details.'}), 500  # type: ignore
+        return jsonify({'success': True, 'history': history})  # type: ignore
+
+    # Returns chronological follow/unfollow/re-follow timeline events for a configured target
+    @app.route('/api/follow-timeline/<username>')
+    def api_follow_timeline(username):  # type: ignore
+        try:
+            user = normalize_instagram_username(username)
+        except ValueError as e:
+            # codeql[py/stack-trace-exposure]
+            return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+        with WEB_DASHBOARD_DATA_LOCK:
+            configured_targets = set(WEB_DASHBOARD_DATA.get('targets', {}))
+        if user not in configured_targets:
+            return jsonify({'success': False, 'error': 'Target is not configured'}), 404  # type: ignore
+
+        relation = (flask_request.args.get('relation') or 'all').strip().casefold()  # type: ignore[union-attr]
+        if relation not in ('all', 'followers', 'followings'):
+            return jsonify({'success': False, 'error': "'relation' must be 'all', 'followers' or 'followings'"}), 400  # type: ignore
+        event_filter = (flask_request.args.get('event') or 'all').strip().casefold()  # type: ignore[union-attr]
+        if event_filter not in ('all', 'first_seen', 'added', 'removed', 're_added'):
+            return jsonify({'success': False, 'error': "Invalid 'event' filter"}), 400  # type: ignore
+        hide_partial = (flask_request.args.get('hide_partial') or '').strip().casefold() in ('1', 'true', 'yes')  # type: ignore[union-attr]
+        query_text = (flask_request.args.get('q') or '').strip()[:100]  # type: ignore[union-attr]
+        raw_offset = flask_request.args.get('offset')  # type: ignore[union-attr]
+        raw_limit = flask_request.args.get('limit')  # type: ignore[union-attr]
+        try:
+            offset = int(raw_offset) if raw_offset is not None and raw_offset != '' else 0
+            limit = int(raw_limit) if raw_limit is not None and raw_limit != '' else 50
+        except ValueError:
+            return jsonify({'success': False, 'error': "'offset' and 'limit' must be integers"}), 400  # type: ignore
+        if offset < 0 or limit < 1 or limit > 200:
+            return jsonify({'success': False, 'error': "'offset' must be >= 0 and 'limit' must be between 1 and 200"}), 400  # type: ignore
+
+        try:
+            timeline = query_follow_timeline(
+                user,
+                relation=relation,
+                event_filter=event_filter,
+                hide_partial=hide_partial,
+                query=query_text,
+                offset=offset,
+                limit=limit,
+                is_multi=len(configured_targets) > 1,
+                all_targets=sorted(configured_targets),
+            )
+        except Exception as e:
+            debug_print("Follow timeline", user=user, error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not read follow timeline. Check the local debug output for details.'}), 500  # type: ignore
+        return jsonify({'success': True, 'timeline': timeline})  # type: ignore
+
+    # Returns a unified chronological follow timeline across all configured targets with cross-target overlap
+    @app.route('/api/follow-timeline-all')
+    def api_follow_timeline_all():  # type: ignore
+        with WEB_DASHBOARD_DATA_LOCK:
+            configured_targets = sorted(WEB_DASHBOARD_DATA.get('targets', {}).keys())
+
+        relation = (flask_request.args.get('relation') or 'all').strip().casefold()  # type: ignore[union-attr]
+        if relation not in ('all', 'followers', 'followings'):
+            return jsonify({'success': False, 'error': "'relation' must be 'all', 'followers' or 'followings'"}), 400  # type: ignore
+        event_filter = (flask_request.args.get('event') or 'all').strip().casefold()  # type: ignore[union-attr]
+        if event_filter not in ('all', 'first_seen', 'added', 'removed', 're_added'):
+            return jsonify({'success': False, 'error': "Invalid 'event' filter"}), 400  # type: ignore
+        hide_partial = (flask_request.args.get('hide_partial') or '').strip().casefold() in ('1', 'true', 'yes')  # type: ignore[union-attr]
+        query_text = (flask_request.args.get('q') or '').strip()[:100]  # type: ignore[union-attr]
+        raw_offset = flask_request.args.get('offset')  # type: ignore[union-attr]
+        raw_limit = flask_request.args.get('limit')  # type: ignore[union-attr]
+        try:
+            offset = int(raw_offset) if raw_offset is not None and raw_offset != '' else 0
+            limit = int(raw_limit) if raw_limit is not None and raw_limit != '' else 50
+        except ValueError:
+            return jsonify({'success': False, 'error': "'offset' and 'limit' must be integers"}), 400  # type: ignore
+        if offset < 0 or limit < 1 or limit > 200:
+            return jsonify({'success': False, 'error': "'offset' must be >= 0 and 'limit' must be between 1 and 200"}), 400  # type: ignore
+
+        try:
+            timeline = query_all_targets_follow_timeline(
+                configured_targets,
+                relation=relation,
+                event_filter=event_filter,
+                hide_partial=hide_partial,
+                query=query_text,
+                offset=offset,
+                limit=limit,
+            )
+        except Exception as e:
+            debug_print("Follow timeline all", error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not read unified follow timeline.'}), 500  # type: ignore
+        return jsonify({'success': True, 'timeline': timeline})  # type: ignore
+
+    # Returns complete lifecycle history for one handle within a target's follow timeline
+    @app.route('/api/follow-timeline/<username>/handle/<handle>')
+    def api_follow_timeline_handle(username, handle):  # type: ignore
+        try:
+            user = normalize_instagram_username(username)
+            member = normalize_instagram_username(handle)
+        except ValueError as e:
+            # codeql[py/stack-trace-exposure]
+            return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+        with WEB_DASHBOARD_DATA_LOCK:
+            configured_targets = set(WEB_DASHBOARD_DATA.get('targets', {}))
+        if user not in configured_targets:
+            return jsonify({'success': False, 'error': 'Target is not configured'}), 404  # type: ignore
+        try:
+            detail = get_follow_timeline_handle_detail(user, member, is_multi=len(configured_targets) > 1)
+        except Exception as e:
+            debug_print("Follow timeline handle", user=user, error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not read handle timeline.'}), 500  # type: ignore
+        return jsonify({'success': True, 'detail': detail})  # type: ignore
+
+    # Returns recent follower/following additions and removals with reciprocal other-side analysis
+    @app.route('/api/follow-changes/<username>')
+    def api_follow_changes(username):  # type: ignore
+        try:
+            user = normalize_instagram_username(username)
+        except ValueError as e:
+            # codeql[py/stack-trace-exposure]
+            return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+        with WEB_DASHBOARD_DATA_LOCK:
+            configured_targets = set(WEB_DASHBOARD_DATA.get('targets', {}))
+        if user not in configured_targets:
+            return jsonify({'success': False, 'error': 'Target is not configured'}), 404  # type: ignore
+
+        relation = (flask_request.args.get('relation') or 'all').strip().casefold()  # type: ignore[union-attr]
+        if relation not in ('all', 'followers', 'followings'):
+            return jsonify({'success': False, 'error': "'relation' must be 'all', 'followers' or 'followings'"}), 400  # type: ignore
+        include_partial = (flask_request.args.get('include_partial') or '').strip().casefold() in ('1', 'true', 'yes')  # type: ignore[union-attr]
+        raw_limit = flask_request.args.get('limit')  # type: ignore[union-attr]
+        try:
+            limit = int(raw_limit) if raw_limit is not None and raw_limit != '' else 100
+        except ValueError:
+            return jsonify({'success': False, 'error': "'limit' must be an integer"}), 400  # type: ignore
+        if limit < 1 or limit > 300:
+            return jsonify({'success': False, 'error': "'limit' must be between 1 and 300"}), 400  # type: ignore
+
+        try:
+            changes = query_target_follow_changes(
+                user,
+                relation=relation,
+                include_partial=include_partial,
+                limit=limit,
+                is_multi=len(configured_targets) > 1,
+            )
+        except Exception as e:
+            debug_print("Follow changes", user=user, error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not read follow changes.'}), 500  # type: ignore
+        return jsonify({'success': True, 'changes': changes})  # type: ignore
+
+    # Sets or clears the baseline cutoff timestamp for a target's follow-change counters
+    @app.route('/api/follow-changes/<username>/cutoff', methods=['POST'])
+    def api_follow_changes_cutoff(username):  # type: ignore
+        try:
+            user = normalize_instagram_username(username)
+        except ValueError as e:
+            # codeql[py/stack-trace-exposure]
+            return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+        with WEB_DASHBOARD_DATA_LOCK:
+            configured_targets = set(WEB_DASHBOARD_DATA.get('targets', {}))
+        if user not in configured_targets:
+            return jsonify({'success': False, 'error': 'Target is not configured'}), 404  # type: ignore
+
+        data = flask_request.get_json(silent=True) or {}  # type: ignore[union-attr]
+        if not isinstance(data, dict):
+            return jsonify({'success': False, 'error': 'Invalid JSON payload'}), 400  # type: ignore
+        relation = str(data.get('relation') or 'all').strip().casefold()
+        if relation not in ('all', 'followers', 'followings'):
+            return jsonify({'success': False, 'error': "'relation' must be 'all', 'followers' or 'followings'"}), 400  # type: ignore
+        clear_flag = bool(data.get('clear', False))
+
+        try:
+            cutoffs = set_follow_timeline_cutoff(
+                user,
+                relation=relation,
+                clear=clear_flag,
+                is_multi=len(configured_targets) > 1,
+            )
+            action_label = "Cleared" if clear_flag else "Set"
+            log_activity(f"{action_label} follow baseline cutoff ({relation})", user=user, level='system')
+        except Exception as e:
+            debug_print("Follow cutoff", user=user, error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not update baseline cutoff.'}), 500  # type: ignore
+        return jsonify({'success': True, 'cutoffs': cutoffs})  # type: ignore
+
+    # Returns chronological historical counts (followers, followings, posts) parsed offline from local logs and CSVs
+    @app.route('/api/trends/<username>')
+    def api_target_trends(username):  # type: ignore
+        try:
+            user = normalize_instagram_username(username)
+        except ValueError as e:
+            # codeql[py/stack-trace-exposure]
+            return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+
+        with WEB_DASHBOARD_DATA_LOCK:
+            configured_targets = WEB_DASHBOARD_DATA.get('targets', {})
+            if user not in configured_targets:
+                return jsonify({'success': False, 'error': 'Target not found'}), 404  # type: ignore
+            live_target = copy.deepcopy(configured_targets.get(user) or {})
+            is_multi = len(configured_targets) > 1
+
+        try:
+            trends = build_target_trends(user, is_multi=is_multi, live_target=live_target)
+        except Exception as e:
+            debug_print("Target trends", user=user, error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not build target trends.'}), 500  # type: ignore
+        return jsonify({'success': True, 'trends': trends})  # type: ignore
+
+    # Reads, adds or updates watched profiles and returns live cross-target presence plus recorded hits
+    @app.route('/api/watchlist', methods=['GET', 'POST'])  # type: ignore[misc]
+    def api_watchlist():  # type: ignore
+        with WEB_DASHBOARD_DATA_LOCK:
+            configured_targets = sorted(WEB_DASHBOARD_DATA.get('targets', {}).keys())
+
+        if flask_request.method == 'POST':  # type: ignore[union-attr]
+            body = flask_request.get_json(silent=True)  # type: ignore[union-attr]
+            if not isinstance(body, dict):
+                return jsonify({'success': False, 'error': 'Invalid request payload'}), 400  # type: ignore
+            raw_username = (body.get('username') or '').strip()
+            try:
+                watched_user = normalize_instagram_username(raw_username)
+            except ValueError as e:
+                # codeql[py/stack-trace-exposure]
+                return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+            note = str(body.get('note') or '').strip()[:200]
+            raw_targets = body.get('targets')
+            scoped_targets: List[str] = []
+            if isinstance(raw_targets, list):
+                for item in raw_targets:
+                    if not isinstance(item, str) or not item.strip():
+                        continue
+                    try:
+                        scoped_targets.append(normalize_instagram_username(item))
+                    except ValueError as e:
+                        # codeql[py/stack-trace-exposure]
+                        return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+            scoped_targets = sorted(set(scoped_targets))
+            try:
+                add_watchlist_entry(watched_user, note=note, targets=scoped_targets)
+            except Exception as e:
+                debug_print("Watchlist add", error=sanitize_dashboard_error_text(e))
+                return jsonify({'success': False, 'error': 'Could not save watchlist entry.'}), 500  # type: ignore
+            return jsonify({'success': True, 'username': apply_privacy_substitutions(watched_user)})  # type: ignore
+
+        try:
+            payload = get_watchlist_dashboard_payload(configured_targets)
+        except Exception as e:
+            debug_print("Watchlist read", error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not read watchlist.'}), 500  # type: ignore
+        return jsonify({'success': True, 'watchlist': payload})  # type: ignore
+
+    # Removes one watched profile from the persistent watchlist
+    @app.route('/api/watchlist/<username>', methods=['DELETE'])  # type: ignore[misc]
+    def api_watchlist_delete(username):  # type: ignore
+        try:
+            watched_user = normalize_instagram_username(username)
+        except ValueError as e:
+            # codeql[py/stack-trace-exposure]
+            return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
+        try:
+            removed = remove_watchlist_entry(watched_user)
+        except Exception as e:
+            debug_print("Watchlist delete", error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not remove watchlist entry.'}), 500  # type: ignore
+        if not removed:
+            return jsonify({'success': False, 'error': 'Watched profile not found'}), 404  # type: ignore
+        return jsonify({'success': True})  # type: ignore
+
+    # Clears recorded watchlist hit history while keeping watched profiles intact
+    @app.route('/api/watchlist/hits/clear', methods=['POST'])  # type: ignore[misc]
+    def api_watchlist_clear_hits():  # type: ignore
+        try:
+            clear_watchlist_hits()
+        except Exception as e:
+            debug_print("Watchlist clear hits", error=sanitize_dashboard_error_text(e))
+            return jsonify({'success': False, 'error': 'Could not clear watchlist hits.'}), 500  # type: ignore
+        return jsonify({'success': True})  # type: ignore
 
     # Catch TemplateNotFound specifically to show friendly error
     if jinja2 is not None:
@@ -3573,6 +4100,8 @@ def create_web_dashboard_app():
     @app.route('/api/trigger-check', methods=['POST'])
     def api_trigger_check():  # type: ignore
         global MANUAL_CHECK_TRIGGERED
+        if WEB_DASHBOARD_OFFLINE_ONLY:
+            return jsonify({'success': False, 'error': 'Offline viewer mode is active — Instagram requests are disabled.'}), 403  # type: ignore
         data = flask_request.get_json(silent=True) or {}  # type: ignore
         target = data.get('target')
 
@@ -3642,6 +4171,8 @@ def create_web_dashboard_app():
                 }
 
             sync_target_usernames_from_dashboard()
+            persist_active_config_updates({"TARGET_USERNAMES": list(TARGET_USERNAMES)})
+            hydrate_web_dashboard_from_disk(target_names=[username], is_multi=len(TARGET_USERNAMES) > 1)
 
             log_activity(f"Added target", user=username, level='system')
 
@@ -3675,12 +4206,15 @@ def create_web_dashboard_app():
 
         if removed:
             sync_target_usernames_from_dashboard()
+            persist_active_config_updates({"TARGET_USERNAMES": list(TARGET_USERNAMES)})
             log_activity(f"Removed target", user=username, level='warning')
             return jsonify({'success': True})  # type: ignore
         return jsonify({'success': False, 'error': 'Target not found'}), 404  # type: ignore
 
     @app.route('/api/monitoring/start', methods=['POST'])
     def api_start_monitoring():  # type: ignore
+        if WEB_DASHBOARD_OFFLINE_ONLY:
+            return jsonify({'success': False, 'error': 'Offline viewer mode is active — Instagram requests are disabled.'}), 403  # type: ignore
         data = flask_request.get_json(silent=True) or {}  # type: ignore
         target = data.get('target')
 
@@ -3740,7 +4274,7 @@ def create_web_dashboard_app():
         global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_MEDIA, PROXY_REFRESH_VERSION
         global FOLLOWERS_CHURN_DETECTION, DEBUG_MODE, SESSION_USERNAME, VERBOSE_MODE
         global SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_SSL, SENDER_EMAIL, RECEIVER_EMAIL
-        global SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS
+        global SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS, CACHE_FOLLOWER_AVATARS
         global ENABLE_JITTER, DETECT_CHANGED_PROFILE_PIC, SKIP_SESSION, CLI_CONFIG_PATH
         global DOTENV_FILE, WEB_DASHBOARD_TEMPLATE_DIR, LOCAL_TIMEZONE, OUTPUT_DIR, CSV_FILE
         global BE_HUMAN, SKIP_FOLLOWERS, SKIP_FOLLOWINGS, LIVENESS_CHECK_INTERVAL, SKIP_FOLLOW_CHANGES
@@ -3757,7 +4291,7 @@ def create_web_dashboard_app():
         boolean_keys = {
             'email_notifications', 'follower_notifications', 'error_notifications', 'webhook_enabled', 'webhook_status', 'webhook_followers', 'webhook_errors',
             'proxy_enabled', 'proxy_webhooks', 'proxy_media', 'followers_churn', 'verbose_mode', 'debug_mode', 'be_human', 'skip_followers', 'skip_followings',
-            'skip_follow_changes', 'skip_stories', 'skip_posts', 'get_more_post_details', 'fetch_reels', 'detect_collab_posts', 'profile_pic_changes', 'skip_session_login',
+            'skip_follow_changes', 'skip_stories', 'skip_posts', 'get_more_post_details', 'fetch_reels', 'detect_collab_posts', 'cache_follower_avatars', 'profile_pic_changes', 'skip_session_login',
             'logging_enabled', 'check_posts_in_hours_range', 'hours_verbose', 'dashboard_show_check_seconds', 'time_format_12h', 'smtp_ssl'
         }
         integer_ranges = {
@@ -3952,6 +4486,7 @@ def create_web_dashboard_app():
         GET_MORE_POST_DETAILS = bool(update_setting('get_more_post_details', GET_MORE_POST_DETAILS, bool))
         FETCH_REELS = bool(update_setting('fetch_reels', FETCH_REELS, bool))
         DETECT_COLLAB_POSTS = bool(update_setting('detect_collab_posts', DETECT_COLLAB_POSTS, bool))
+        CACHE_FOLLOWER_AVATARS = bool(update_setting('cache_follower_avatars', CACHE_FOLLOWER_AVATARS, bool))
         DETECT_CHANGED_PROFILE_PIC = bool(update_setting('profile_pic_changes', DETECT_CHANGED_PROFILE_PIC, bool))
         SKIP_SESSION = bool(update_setting('skip_session_login', SKIP_SESSION, bool))
         LIVENESS_CHECK_INTERVAL = int(update_setting('liveness_check_interval', LIVENESS_CHECK_INTERVAL, int))
@@ -4026,7 +4561,7 @@ def create_web_dashboard_app():
         global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_MEDIA
         global FOLLOWERS_CHURN_DETECTION, DEBUG_MODE, SESSION_USERNAME, VERBOSE_MODE
         global SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_SSL, SENDER_EMAIL, RECEIVER_EMAIL
-        global SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS
+        global SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS, CACHE_FOLLOWER_AVATARS
         global ENABLE_JITTER, DETECT_CHANGED_PROFILE_PIC, SKIP_SESSION, CLI_CONFIG_PATH
         global DOTENV_FILE, WEB_DASHBOARD_TEMPLATE_DIR, LOCAL_TIMEZONE, OUTPUT_DIR, CSV_FILE
         global BE_HUMAN, SKIP_FOLLOWERS, SKIP_FOLLOWINGS, LIVENESS_CHECK_INTERVAL, SKIP_FOLLOW_CHANGES
@@ -4071,6 +4606,7 @@ def create_web_dashboard_app():
                 'get_more_post_details': GET_MORE_POST_DETAILS,
                 'fetch_reels': FETCH_REELS,
                 'detect_collab_posts': DETECT_COLLAB_POSTS,
+                'cache_follower_avatars': CACHE_FOLLOWER_AVATARS,
                 'enable_jitter': ENABLE_JITTER,
                 'profile_pic_changes': DETECT_CHANGED_PROFILE_PIC,
                 'skip_session_login': SKIP_SESSION,
@@ -4111,6 +4647,65 @@ def create_web_dashboard_app():
             ok, changes, err, code = apply_settings_update(data)
             if not ok:
                 return jsonify({'success': False, 'error': err}), code  # type: ignore
+            if changes and isinstance(data, dict):
+                ui_to_config_key = {
+                    'check_interval': 'INSTA_CHECK_INTERVAL',
+                    'random_low': 'RANDOM_SLEEP_DIFF_LOW',
+                    'random_high': 'RANDOM_SLEEP_DIFF_HIGH',
+                    'email_notifications': 'STATUS_NOTIFICATION',
+                    'follower_notifications': 'FOLLOWERS_NOTIFICATION',
+                    'error_notifications': 'ERROR_NOTIFICATION',
+                    'webhook_enabled': 'WEBHOOK_ENABLED',
+                    'webhook_provider': 'WEBHOOK_PROVIDER',
+                    'webhook_status': 'WEBHOOK_STATUS_NOTIFICATION',
+                    'webhook_followers': 'WEBHOOK_FOLLOWERS_NOTIFICATION',
+                    'webhook_errors': 'WEBHOOK_ERROR_NOTIFICATION',
+                    'proxy_enabled': 'PROXY_ENABLED',
+                    'proxy_cert': 'PROXY_CERT_PATH',
+                    'proxy_webhooks': 'PROXY_WEBHOOKS',
+                    'proxy_media': 'PROXY_MEDIA',
+                    'followers_churn': 'FOLLOWERS_CHURN_DETECTION',
+                    'verbose_mode': 'VERBOSE_MODE',
+                    'debug_mode': 'DEBUG_MODE',
+                    'be_human': 'BE_HUMAN',
+                    'skip_followers': 'SKIP_FOLLOWERS',
+                    'skip_followings': 'SKIP_FOLLOWINGS',
+                    'skip_follow_changes': 'SKIP_FOLLOW_CHANGES',
+                    'skip_stories': 'SKIP_GETTING_STORY_DETAILS',
+                    'skip_posts': 'SKIP_GETTING_POSTS_DETAILS',
+                    'get_more_post_details': 'GET_MORE_POST_DETAILS',
+                    'fetch_reels': 'FETCH_REELS',
+                    'detect_collab_posts': 'DETECT_COLLAB_POSTS',
+                    'cache_follower_avatars': 'CACHE_FOLLOWER_AVATARS',
+                    'profile_pic_changes': 'DETECT_CHANGED_PROFILE_PIC',
+                    'skip_session_login': 'SKIP_SESSION',
+                    'liveness_check_interval': 'LIVENESS_CHECK_INTERVAL',
+                    'logging_enabled': 'DISABLE_LOGGING',
+                    'check_posts_in_hours_range': 'CHECK_POSTS_IN_HOURS_RANGE',
+                    'hours_verbose': 'HOURS_VERBOSE',
+                    'min_h1': 'MIN_H1',
+                    'max_h1': 'MAX_H1',
+                    'min_h2': 'MIN_H2',
+                    'max_h2': 'MAX_H2',
+                    'dashboard_show_check_seconds': 'DASHBOARD_SHOW_CHECK_SECONDS',
+                    'time_format_12h': 'TIME_FORMAT_12H',
+                    'http_backend': 'HTTP_BACKEND',
+                    'impersonate': 'CURL_CFFI_IMPERSONATE',
+                    'follow_list_source': 'FOLLOW_LIST_SOURCE',
+                    'smtp_host': 'SMTP_HOST',
+                    'smtp_port': 'SMTP_PORT',
+                    'smtp_user': 'SMTP_USER',
+                    'smtp_ssl': 'SMTP_SSL',
+                    'sender_email': 'SENDER_EMAIL',
+                    'receiver_email': 'RECEIVER_EMAIL',
+                    'csv_filename': 'CSV_FILE',
+                }
+                persisted_updates = {
+                    cfg_key: globals()[cfg_key]
+                    for ui_key, cfg_key in ui_to_config_key.items()
+                    if ui_key in data and cfg_key in globals()
+                }
+                persist_active_config_updates(persisted_updates)
             return jsonify({'success': True, 'changes': changes})  # type: ignore
 
     @app.route('/api/generate-config', methods=['POST'])  # type: ignore[misc]
@@ -4188,6 +4783,7 @@ def create_web_dashboard_app():
             if username:
                 SESSION_USERNAME = username
                 SKIP_SESSION = False
+                persist_active_config_updates({"SESSION_USERNAME": SESSION_USERNAME, "SKIP_SESSION": SKIP_SESSION})
                 with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
                     WEB_DASHBOARD_DATA['session'] = {'username': username, 'active': False, 'method': method}
 
@@ -4257,6 +4853,7 @@ def create_web_dashboard_app():
 
         SESSION_USERNAME = username
         SKIP_SESSION = False
+        persist_active_config_updates({"SESSION_USERNAME": SESSION_USERNAME, "SKIP_SESSION": SKIP_SESSION})
 
         with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
             WEB_DASHBOARD_DATA['session'] = {'username': username, 'active': True, 'method': browser}
@@ -4302,6 +4899,8 @@ def create_web_dashboard_app():
 
     @app.route('/api/session/test', methods=['POST'])
     def api_test_session():  # type: ignore
+        if WEB_DASHBOARD_OFFLINE_ONLY:
+            return jsonify({'success': False, 'error': 'Offline viewer mode is active — Instagram requests are disabled.'}), 403  # type: ignore
         if not SESSION_USERNAME:
             return jsonify({'success': False, 'error': 'No session configured'})  # type: ignore
 
@@ -4370,6 +4969,8 @@ def create_web_dashboard_app():
     @app.route('/api/session/refresh', methods=['POST'])
     def api_refresh_session():  # type: ignore
         global SESSION_USERNAME, SESSION_PASSWORD
+        if WEB_DASHBOARD_OFFLINE_ONLY:
+            return jsonify({'success': False, 'error': 'Offline viewer mode is active — Instagram requests are disabled.'}), 403  # type: ignore
         if not SESSION_USERNAME:
             return jsonify({'success': False, 'error': 'No session configured'})  # type: ignore
         if circuit_breaker_state():
@@ -4547,6 +5148,10 @@ def sync_target_usernames_from_dashboard() -> None:
 # Starts monitoring for a specific target in standalone mode
 def start_monitoring_for_target(username, wait_event=None, signal_event=None, delay_s=0):
     global WEB_DASHBOARD_MONITOR_THREADS, WEB_DASHBOARD_STOP_EVENTS
+    if WEB_DASHBOARD_OFFLINE_ONLY:
+        if signal_event:
+            signal_event.set()
+        return False
     username = normalize_instagram_username(username)
     if not recover_account_on_startup():
         with ACCOUNT_BREAKER_MEMORY_LOCK:
@@ -4975,6 +5580,7 @@ def update_ui_data(targets=None, config=None, check_count=None, last_check=None,
 
 # Updates the web dashboard data store
 def update_web_dashboard_data(targets=None, config=None, check_count=None, last_check=None, next_check=None, is_monitoring=None):
+    should_persist = False
     with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
         if targets is not None:
             if 'targets' not in WEB_DASHBOARD_DATA:
@@ -4982,9 +5588,23 @@ def update_web_dashboard_data(targets=None, config=None, check_count=None, last_
             for user, data in targets.items():
                 if user not in WEB_DASHBOARD_DATA['targets']:
                     WEB_DASHBOARD_DATA['targets'][user] = {}
-                # Deep merge the target data
+                # Deep merge the target data and compute numeric deltas against the last recorded count
                 if isinstance(data, dict):
-                    WEB_DASHBOARD_DATA['targets'][user].update(data)
+                    target_obj = WEB_DASHBOARD_DATA['targets'][user]
+                    for metric in ('followers', 'following', 'posts', 'reels'):
+                        new_val = data.get(metric)
+                        old_val = target_obj.get(metric)
+                        if (
+                            isinstance(new_val, int)
+                            and not isinstance(new_val, bool)
+                            and isinstance(old_val, int)
+                            and not isinstance(old_val, bool)
+                            and new_val != old_val
+                        ):
+                            target_obj[f"{metric}_delta"] = new_val - old_val
+                    target_obj.update(data)
+                    if any(k in data for k in ('followers', 'following', 'posts', 'reels', 'stories', 'last_post', 'last_story', 'new_update', 'is_private')):
+                        should_persist = True
                 else:
                     WEB_DASHBOARD_DATA['targets'][user] = data
         if config is not None:
@@ -4996,8 +5616,10 @@ def update_web_dashboard_data(targets=None, config=None, check_count=None, last_
                 WEB_DASHBOARD_DATA['config'] = config
         if check_count is not None:
             WEB_DASHBOARD_DATA['check_count'] = check_count
+            should_persist = True
         if last_check is not None:
             WEB_DASHBOARD_DATA['last_check'] = last_check
+            should_persist = True
         if next_check is not None:
             WEB_DASHBOARD_DATA['next_check'] = next_check
         if is_monitoring is not None:
@@ -5026,6 +5648,10 @@ def update_web_dashboard_data(targets=None, config=None, check_count=None, last_
                     # Set the latest for backward compatibility
                     target_obj['last_post'] = new_update if not str(new_update.get('type', '')).startswith('Story') else target_obj.get('last_post')
                     target_obj['last_story'] = new_update if str(new_update.get('type', '')).startswith('Story') else target_obj.get('last_story')
+                    should_persist = True
+
+    if should_persist and WEB_DASHBOARD_ENABLED:
+        save_web_dashboard_state()
 
 
 # Logs an activity to both Dashboard and Web Dashboard activity feeds
@@ -6823,6 +7449,12 @@ def compare_and_log_follower_changes(user, change_type, old_list, new_list, csv_
                 except Exception as e:
                     print_recovery_error(e, context="file_write", summary=f"Could not write the CSV entry to '{csv_file_name}': {e}")
             print()
+
+        # Check watchlist matches for added and removed handles
+        try:
+            check_watchlist_follow_changes(user, change_type, added, removed)
+        except Exception as e:
+            debug_print("Watchlist follow check", user=user, error=sanitize_dashboard_error_text(e))
 
     return (added_list, removed_list, added_list_html, removed_list_html, added_list_webhook, removed_list_webhook, added_mbody, removed_mbody)
 
@@ -12021,6 +12653,7 @@ def get_dashboard_config_data(final_log_path=None, imgcat_exe=None, profile_pic_
         'get_more_post_details': GET_MORE_POST_DETAILS,
         'fetch_reels': FETCH_REELS,
         'detect_collab_posts': DETECT_COLLAB_POSTS,
+        'cache_follower_avatars': CACHE_FOLLOWER_AVATARS,
         'followers_churn': FOLLOWERS_CHURN_DETECTION,
         'identity_budget': IDENTITY_BUDGET_PER_DAY,
         'circuit_breaker': bool(circuit_breaker_state()) if CIRCUIT_BREAKER else None,
@@ -14175,6 +14808,8 @@ def iter_rest_follow_list(bot, profile, kind: str, record_exposure: bool = False
             for node in entries:
                 candidate = profile_from_rest_node(context, node)
                 if candidate is not None:
+                    if CACHE_FOLLOWER_AVATARS:
+                        enqueue_follower_avatar_cache(node)
                     yield candidate
 
             previous_cursor = cursor
@@ -14648,6 +15283,7 @@ def follow_list_generator(bot, profile, kind: str, record_exposure: bool = False
 # Carries fetched usernames plus whether the source generator was fully exhausted
 class PaginatedUsernameResult(list):
     complete = False
+    duplicates_skipped = 0
 
 
 # Returns whether a fetched username list is safe to compare or persist
@@ -14660,16 +15296,18 @@ def is_complete_username_baseline(result, reported_count):
 def reject_shrinking_username_baseline(result, reported_count, previous, kind: str, user: str = "") -> None:
     if not getattr(result, 'complete', False) or not previous:
         return
-    if int(reported_count or 0) <= len(result) or len(previous) <= len(result):
+    prev_unique = len(set(previous))
+    if int(reported_count or 0) <= len(result) or prev_unique <= len(result):
         return
     result.complete = False
-    msg = f"The {kind} list came back with {len(result)} of about {reported_count} while {len(previous)} were already saved, so the saved list is kept"
+    msg = f"The {kind} list came back with {len(result)} of about {reported_count} while {prev_unique} were already saved, so the saved list is kept"
     print(f"* {msg}")
     log_activity(msg, user=user, level='system')
 
 
 # Atomically replaces a complete follower or following baseline file
 def save_username_baseline(filename, reported_count, usernames):
+    deduped = list(dict.fromkeys(usernames))
     destination = os.path.abspath(filename)
     destination_dir = os.path.dirname(destination)
     os.makedirs(destination_dir, exist_ok=True)
@@ -14677,13 +15315,18 @@ def save_username_baseline(filename, reported_count, usernames):
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=destination_dir, prefix=f".{os.path.basename(destination)}.", suffix='.tmp', delete=False) as handle:
             temporary_path = handle.name
-            json.dump([reported_count, list(usernames)], handle, indent=2)
+            json.dump([reported_count, deduped], handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary_path, destination)
     finally:
         if temporary_path and os.path.exists(temporary_path):
             os.remove(temporary_path)
+    # Record snapshot transitions in the per-target follow timeline when saving a standard baseline
+    try:
+        _record_timeline_from_baseline_path(destination, reported_count, deduped)
+    except Exception as e:
+        debug_print("Follow timeline save", error=sanitize_dashboard_error_text(e))
 
 
 # Latches the account safety stop and ends the scan with whatever it had already fetched
@@ -14778,110 +15421,165 @@ def _fetch_usernames_paginated_locked(bot, get_generator_fn, max_per_batch, tota
         print(f"* {msg}")  # if pbar, this will go to log, while the thread_pbar.write only goes to screen
         log_activity(msg, user=user)
 
-    while True:
-        # Shutdown requested between batches: return what was fetched so far, never None
-        if stop_event is not None and stop_event.is_set():
-            return results
+    fetch_type = getattr(_thread_local, 'FETCH_TYPE', None)
+    kind_label = "Followers" if fetch_type == 'follower' else ("Following" if fetch_type == 'followee' else "List")
+    total_expected = int(estimated_limit or 0)
+    last_progress_emit = 0.0
 
-        try:
-            budget_left = identity_budget_remaining()
-        except ExposureLedgerError as safety_error:
-            return _stop_fetch_for_unavailable_ledger(safety_error, results, user)
+    # Pushes live percentage and item count to the dashboard while a follow list is downloading
+    def _emit_fetch_progress(fetched_count: int, pause_remaining: int = 0, force: bool = False) -> None:
+        nonlocal last_progress_emit
+        if not user or not (WEB_DASHBOARD_ENABLED or DASHBOARD_ENABLED):
+            return
+        now_mono = time.monotonic()
+        if not force and (now_mono - last_progress_emit) < 0.35:
+            return
+        last_progress_emit = now_mono
+        if total_expected > 0:
+            pct = min(100, int((fetched_count * 100) / total_expected))
+            status_text = f"{pct}% Downloading {kind_label} ({fetched_count} / {total_expected})"
+        else:
+            pct = 0
+            status_text = f"Downloading {kind_label} ({fetched_count})"
+        if pause_remaining > 0:
+            status_text = f"{status_text} · pause {pause_remaining}s"
+        update_ui_data(
+            targets={
+                user: {
+                    'status': status_text,
+                    'download_progress': {
+                        'kind': kind_label,
+                        'current': fetched_count,
+                        'total': total_expected,
+                        'percent': pct,
+                        'pause_remaining': pause_remaining,
+                    },
+                }
+            }
+        )
 
-        if budget_left is not None and budget_left <= 0:
-            print(f"* Daily identity budget of {IDENTITY_BUDGET_PER_DAY} reached, stopping the name fetch here")
-            log_activity(f"Daily identity budget reached after {len(results)} names", user=user, level='system')
-            break
+    _emit_fetch_progress(0, force=True)
+    seen_usernames: set[str] = set()
 
-        batch = []
-        generator_exhausted = False
-        try:
-            for f in gen:
-                batch.append(f.username)
-                # The budget counts names returned, so it caps the batch even mid-flight
-                if budget_left is not None and len(batch) >= budget_left:
-                    break
-                if advanced_fetch and max_per_batch and (len(batch) >= max_per_batch):
-                    break  # pause; generator retains its position
-                # Stop mid-batch at total_limit, otherwise a per_batch above it over-fetches by a full batch
-                if advanced_fetch and total_limit and (len(results) + len(batch) >= total_limit):
-                    break
-            else:
-                generator_exhausted = True
-        except ExposureLedgerError as safety_error:
-            results.extend(batch)
-            return _stop_fetch_for_unavailable_ledger(safety_error, results, user)
-        except Exception:
-            # Names already returned still cost the account, so bank them before the error propagates
-            results.extend(batch)
-            if not identities_counted_at_source:
-                # A ledger that dies here must not replace the Instagram error the caller needs to see
-                try:
-                    record_identities_returned(len(batch))
-                except ExposureLedgerError as safety_error:
-                    _mark_account_safety_unavailable(safety_error)
-            raise
+    try:
+        while True:
+            # Shutdown requested between batches: return what was fetched so far, never None
+            if stop_event is not None and stop_event.is_set():
+                return results
 
-        if not batch:
-            results.complete = True
-            break  # generator fully exhausted
-
-        results.extend(batch)
-        if not identities_counted_at_source:
             try:
-                record_identities_returned(len(batch))
+                budget_left = identity_budget_remaining()
             except ExposureLedgerError as safety_error:
                 return _stop_fetch_for_unavailable_ledger(safety_error, results, user)
 
-        if generator_exhausted:
-            results.complete = True
-            break
+            if budget_left is not None and budget_left <= 0:
+                print(f"* Daily identity budget of {IDENTITY_BUDGET_PER_DAY} reached, stopping the name fetch here")
+                log_activity(f"Daily identity budget reached after {len(results)} names", user=user, level='system')
+                break
 
-        if advanced_fetch and total_limit and len(results) >= total_limit:
-            break
-
-        # advanced fetching feature disabled or generator ran out mid-batch
-        if not advanced_fetch or (max_per_batch and len(batch) < max_per_batch):
-            break
-
-        # advanced fetching feature enabled if here
-        if fetch_delay:
-            # Interruptible wait (stop/recheck aware) similar to the main sleep loop
-            sleep_remaining = fetch_delay
-            batch_info_orig = thread_pbar.unit if thread_pbar else ""
-            while sleep_remaining > 0:
-                if thread_pbar:
-                    # Trim the string, since the whole bar must fit within HORIZONTAL_LINE width (safe_ncols)
-                    batch_info = re.sub(r'^.*?(mins=)', r'\1', batch_info_orig)
-                    # remove existing PAUSED messages. can occur if no accounts fetched for some reason
-                    batch_info = re.sub(r" - PAUSED.*$", "", batch_info) + f" - PAUSED for {sleep_remaining}s"
-                    thread_pbar.unit = batch_info
-                    thread_pbar.refresh()
-                if stop_event is not None and stop_event.is_set():
-                    if thread_pbar:
-                        thread_pbar.unit = batch_info_orig  # restore units back to original state to avoid observed problems
-                    return results
-                # A pending dashboard recheck shortens this wait. The event is left set for the main loop
-                recheck_pending = False
-                if WEB_DASHBOARD_ENABLED:
-                    with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
-                        if user in WEB_DASHBOARD_RECHECK_EVENTS and WEB_DASHBOARD_RECHECK_EVENTS[user].is_set():
-                            recheck_pending = True
-                    # Check for proxy changes from web dashboard
-                    refresh_proxy_if_needed(bot, user)
-                if recheck_pending:
-                    if thread_pbar:
-                        thread_pbar.unit = batch_info_orig  # restore units back to original state to avoid observed problems
-                    break
-
-                wait_chunk = min(1, sleep_remaining)
-                if stop_event is not None:
-                    stop_event.wait(wait_chunk)
+            batch = []
+            raw_batch_count = 0
+            generator_exhausted = False
+            try:
+                for f in gen:
+                    raw_batch_count += 1
+                    uname = f.username
+                    if uname not in seen_usernames:
+                        seen_usernames.add(uname)
+                        batch.append(uname)
+                    else:
+                        results.duplicates_skipped += 1
+                    if raw_batch_count % 10 == 0:
+                        _emit_fetch_progress(len(results) + len(batch))
+                    # The budget counts names returned over the wire, so it caps the batch even mid-flight
+                    if budget_left is not None and raw_batch_count >= budget_left:
+                        break
+                    if advanced_fetch and max_per_batch and (raw_batch_count >= max_per_batch):
+                        break  # pause; generator retains its position
+                    # Stop mid-batch at total_limit, otherwise a per_batch above it over-fetches by a full batch
+                    if advanced_fetch and total_limit and (len(results) + len(batch) >= total_limit):
+                        break
                 else:
-                    time.sleep(wait_chunk)
-                sleep_remaining -= wait_chunk
-            if thread_pbar:
-                thread_pbar.unit = batch_info_orig  # restore units back to original state to avoid observed problems
+                    generator_exhausted = True
+            except ExposureLedgerError as safety_error:
+                results.extend(batch)
+                return _stop_fetch_for_unavailable_ledger(safety_error, results, user)
+            except Exception:
+                # Names already returned still cost the account, so bank them before the error propagates
+                results.extend(batch)
+                if not identities_counted_at_source:
+                    # A ledger that dies here must not replace the Instagram error the caller needs to see
+                    try:
+                        record_identities_returned(raw_batch_count)
+                    except ExposureLedgerError as safety_error:
+                        _mark_account_safety_unavailable(safety_error)
+                raise
+
+            if raw_batch_count == 0:
+                results.complete = True
+                break  # generator fully exhausted
+
+            results.extend(batch)
+            _emit_fetch_progress(len(results), force=True)
+            if not identities_counted_at_source:
+                try:
+                    record_identities_returned(raw_batch_count)
+                except ExposureLedgerError as safety_error:
+                    return _stop_fetch_for_unavailable_ledger(safety_error, results, user)
+
+            if generator_exhausted:
+                results.complete = True
+                break
+
+            if advanced_fetch and total_limit and len(results) >= total_limit:
+                break
+
+            # advanced fetching feature disabled or generator ran out mid-batch
+            if not advanced_fetch or (max_per_batch and raw_batch_count < max_per_batch):
+                break
+
+            # advanced fetching feature enabled if here
+            if fetch_delay:
+                # Interruptible wait (stop/recheck aware) similar to the main sleep loop
+                sleep_remaining = fetch_delay
+                batch_info_orig = thread_pbar.unit if thread_pbar else ""
+                while sleep_remaining > 0:
+                    _emit_fetch_progress(len(results), pause_remaining=int(sleep_remaining), force=True)
+                    if thread_pbar:
+                        # Trim the string, since the whole bar must fit within HORIZONTAL_LINE width (safe_ncols)
+                        batch_info = re.sub(r'^.*?(mins=)', r'\1', batch_info_orig)
+                        # remove existing PAUSED messages. can occur if no accounts fetched for some reason
+                        batch_info = re.sub(r" - PAUSED.*$", "", batch_info) + f" - PAUSED for {sleep_remaining}s"
+                        thread_pbar.unit = batch_info
+                        thread_pbar.refresh()
+                    if stop_event is not None and stop_event.is_set():
+                        if thread_pbar:
+                            thread_pbar.unit = batch_info_orig  # restore units back to original state to avoid observed problems
+                        return results
+                    # A pending dashboard recheck shortens this wait. The event is left set for the main loop
+                    recheck_pending = False
+                    if WEB_DASHBOARD_ENABLED:
+                        with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
+                            if user in WEB_DASHBOARD_RECHECK_EVENTS and WEB_DASHBOARD_RECHECK_EVENTS[user].is_set():
+                                recheck_pending = True
+                        # Check for proxy changes from web dashboard
+                        refresh_proxy_if_needed(bot, user)
+                    if recheck_pending:
+                        if thread_pbar:
+                            thread_pbar.unit = batch_info_orig  # restore units back to original state to avoid observed problems
+                        break
+
+                    wait_chunk = min(1, sleep_remaining)
+                    if stop_event is not None:
+                        stop_event.wait(wait_chunk)
+                    else:
+                        time.sleep(wait_chunk)
+                    sleep_remaining -= wait_chunk
+                if thread_pbar:
+                    thread_pbar.unit = batch_info_orig  # restore units back to original state to avoid observed problems
+    finally:
+        if user and (WEB_DASHBOARD_ENABLED or DASHBOARD_ENABLED):
+            update_ui_data(targets={user: {'download_progress': None}})
 
     return results
 
@@ -15482,6 +16180,7 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
 
         if not getattr(followers, 'complete', False):
             print("* Incomplete followers list returned, baseline not saved")
+            _harvest_partial_follow_timeline(insta_followers_file, followers_count, followers, user=user, kind="followers")
         elif not followers and followers_count > 0:
             print("* Empty followers list returned, baseline not saved")
         else:
@@ -15626,6 +16325,7 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
 
         if not getattr(followings, 'complete', False):
             print("* Incomplete followings list returned, baseline not saved")
+            _harvest_partial_follow_timeline(insta_followings_file, followings_count, followings, user=user, kind="followings")
         elif not followings and followings_count > 0:
             print("* Empty followings list returned, baseline not saved")
         else:
@@ -16493,6 +17193,7 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
                             show_follow_info(followers_count_reported, len(followers), followings_count, len(followings))
                         if not getattr(followings, 'complete', False):
                             print("* Incomplete followings list returned, baseline not saved")
+                            _harvest_partial_follow_timeline(insta_followings_file, followings_count, followings, user=user, kind="followings")
                         elif not followings and followings_count > 0:
                             print("* Empty followings list returned, baseline not saved")
                         else:
@@ -16640,6 +17341,7 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
                             show_follow_info(followers_count, len(followers), followings_count_reported, len(followings))
                         if not getattr(followers, 'complete', False):
                             print("* Incomplete followers list returned, baseline not saved")
+                            _harvest_partial_follow_timeline(insta_followers_file, followers_count, followers, user=user, kind="followers")
                         elif not followers and followers_count > 0:
                             print("* Empty followers list returned, baseline not saved")
                         else:
@@ -16732,6 +17434,10 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
                 bio_old_short = (bio_old[:40] + '...') if len(bio_old) > 40 else bio_old
                 bio_new_short = (bio[:40] + '...') if len(bio) > 40 else bio
                 log_activity(f"Bio changed: {bio_old_short} -> {bio_new_short}", user=user, level='update')
+                try:
+                    check_watchlist_text_interactions(user, "bio_mention", bio, f"https://www.instagram.com/{user}/")
+                except Exception as e:
+                    debug_print("Watchlist bio check", user=user, error=sanitize_dashboard_error_text(e))
                 print(f"Old bio:\n\n{bio_old}\n")
                 print(f"New bio:\n\n{bio}\n")
 
@@ -17132,6 +17838,10 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
                     print(f"Likes:\t\t\t\t\t{likes}")
                     print(f"Comments:\t\t\t\t{comments}")
                     print(f"Tagged users:\t\t\t\t{tagged_users}")
+                    try:
+                        check_watchlist_post_interactions(user, tagged_users, caption, post_url, last_source.lower())
+                    except Exception as e:
+                        debug_print("Watchlist post check", user=user, error=sanitize_dashboard_error_text(e))
 
                     location_mbody = ""
                     location_mbody_html = ""
@@ -19502,6 +20212,2246 @@ def analyze_follows_for_user(user: str, is_multi: bool = False, list_limit: int 
     return result
 
 
+# Loads the newest coherent saved follower and following sets for a target along with analysis metadata
+def _load_coherent_follow_pair(user: str, is_multi: bool = False) -> Tuple[Dict[str, Any], set[str], set[str]]:
+    base = analyze_follows_for_user(user, is_multi=is_multi, list_limit=0)
+    if not base["available"]:
+        return base, set(), set()
+    _, followers, f_status = load_saved_follow_list(base["followers_file"])
+    _, followings, g_status = load_saved_follow_list(base["followings_file"])
+    if f_status != "ok" or g_status != "ok":
+        base["available"] = False
+        return base, set(), set()
+    return base, followers, followings
+
+
+# Returns the union of timeline-recorded handles (excluding confirmed non-partial removals) plus metadata
+def _accumulated_follow_sets(
+    user: str,
+    latest_followers: set[str],
+    latest_followings: set[str],
+    is_multi: bool = False,
+) -> Tuple[set[str], set[str], Dict[str, Any]]:
+    timeline = _load_or_seed_follow_timeline(user, is_multi=is_multi)
+
+    # Keeps handles that are active or only absent from a partial REST snapshot
+    def _effective_set(relation: str, latest: set[str]) -> set[str]:
+        combined = set(latest)
+        bucket = timeline.get(relation, {})
+        if not isinstance(bucket, dict):
+            return combined
+        for handle, entry in bucket.items():
+            if not isinstance(entry, dict):
+                continue
+            status = entry.get("status")
+            if status == "active":
+                combined.add(handle)
+            elif status == "removed":
+                events = entry.get("events") if isinstance(entry.get("events"), list) else []
+                last_ev = events[-1] if events and isinstance(events[-1], dict) else {}
+                # Never drop a handle from Accumulated on partial REST omissions — only a complete snapshot confirms removal
+                if last_ev.get("partial"):
+                    combined.add(handle)
+        return combined
+
+    return (
+        _effective_set("followers", latest_followers),
+        _effective_set("followings", latest_followings),
+        timeline,
+    )
+
+
+# Returns one searchable, paginated follow-analysis category with optional accumulated timeline scope
+def query_follow_analysis_members(
+    user: str,
+    category: str = "not_following_back",
+    query: str = "",
+    offset: int = 0,
+    limit: int = 100,
+    is_multi: bool = False,
+    scope: str = "latest",
+) -> Dict[str, Any]:
+    base, followers, followings = _load_coherent_follow_pair(user, is_multi=is_multi)
+    base["category"] = category
+    base["scope"] = scope
+    base["query"] = query
+    base["offset"] = offset
+    base["limit"] = limit
+    base["items"] = []
+    base["item_avatars"] = {}
+    base["item_dates"] = {}
+    base["total"] = 0
+    base["category_total"] = 0
+    base["has_more"] = False
+    if not base["available"]:
+        return base
+
+    timeline = _load_or_seed_follow_timeline(user, is_multi=is_multi)
+    if scope == "accumulated":
+        followers, followings, timeline = _accumulated_follow_sets(user, followers, followings, is_multi=is_multi)
+        base["followers_fetched"] = len(followers)
+        base["followings_fetched"] = len(followings)
+        base["mutual_count"] = len(followers & followings)
+        base["not_following_back_count"] = len(followings - followers)
+        base["fans_count"] = len(followers - followings)
+        # Recompute partial-coverage notes against the accumulated union counts
+        base["notes"] = [n for n in base.get("notes", []) if not n.startswith(("Follower list is partial", "Following list is partial"))]
+        if base.get("followers_count") and len(followers) < base["followers_count"]:
+            base["notes"].append(f"Follower list is partial ({len(followers)} of {base['followers_count']} accumulated across snapshots).")
+        if base.get("followings_count") and len(followings) < base["followings_count"]:
+            base["notes"].append(f"Following list is partial ({len(followings)} of {base['followings_count']} accumulated across snapshots).")
+
+    if category == "mutual":
+        members = sorted(followers & followings)
+        rel_for_dates = "followings"
+    elif category == "fans":
+        members = sorted(followers - followings)
+        rel_for_dates = "followers"
+    else:
+        members = sorted(followings - followers)
+        rel_for_dates = "followings"
+
+    base["category_total"] = len(members)
+    if query:
+        needle = query.casefold()
+        members = [u for u in members if needle in apply_privacy_substitutions(u).casefold()]
+
+    total = len(members)
+    page = members[offset:offset + limit]
+    base["items"] = page
+    base["item_avatars"] = {
+        apply_privacy_substitutions(u): url
+        for u in page
+        if (url := get_cached_avatar_url(u))
+    }
+    rel_bucket = timeline.get(rel_for_dates, {}) if isinstance(timeline, dict) else {}
+    alt_bucket = timeline.get("followers" if rel_for_dates == "followings" else "followings", {}) if isinstance(timeline, dict) else {}
+    item_dates: Dict[str, Dict[str, Any]] = {}
+    for u in page:
+        rec = rel_bucket.get(u) or alt_bucket.get(u)
+        if isinstance(rec, dict):
+            item_dates[apply_privacy_substitutions(u)] = {
+                "first_seen": rec.get("first_seen"),
+                "last_seen": rec.get("last_seen"),
+                "status": rec.get("status"),
+                "refollow_count": int(rec.get("refollow_count", 0)),
+            }
+    base["item_dates"] = item_dates
+    base["total"] = total
+    base["has_more"] = (offset + len(page)) < total
+    return base
+
+
+# Builds a formula-safe UTF-8 CSV containing mutual, not-following-back and fan relationships for a target
+def build_follow_analysis_csv(user: str, is_multi: bool = False, scope: str = "latest") -> Optional[Tuple[str, str]]:
+    user = normalize_instagram_username(user)
+    base, followers, followings = _load_coherent_follow_pair(user, is_multi=is_multi)
+    if not base["available"]:
+        return None
+
+    timeline = _load_or_seed_follow_timeline(user, is_multi=is_multi)
+    if scope == "accumulated":
+        followers, followings, timeline = _accumulated_follow_sets(user, followers, followings, is_multi=is_multi)
+
+    buf = _io.StringIO()
+    buf.write("\ufeff")
+    writer = csv.writer(buf, lineterminator="\n")
+    if scope == "accumulated":
+        writer.writerow(["Category", "Username", "Profile URL", "First Seen", "Last Seen"])
+    else:
+        writer.writerow(["Category", "Username", "Profile URL"])
+
+    groups = (
+        ("Mutual", sorted(followers & followings), "followings"),
+        ("Not Following Back", sorted(followings - followers), "followings"),
+        ("Fan", sorted(followers - followings), "followers"),
+    )
+    for label, handles, rel_key in groups:
+        rel_bucket = timeline.get(rel_key, {}) if isinstance(timeline, dict) else {}
+        for handle in handles:
+            masked_handle = apply_privacy_substitutions(handle)
+            url = f"https://www.instagram.com/{masked_handle}/"
+            if scope == "accumulated":
+                rec = rel_bucket.get(handle) if isinstance(rel_bucket, dict) else None
+                first_seen = str(rec.get("first_seen") or "") if isinstance(rec, dict) else ""
+                last_seen = str(rec.get("last_seen") or "") if isinstance(rec, dict) else ""
+                writer.writerow([
+                    escape_csv_formula(label),
+                    escape_csv_formula(masked_handle),
+                    escape_csv_formula(url),
+                    escape_csv_formula(first_seen),
+                    escape_csv_formula(last_seen),
+                ])
+            else:
+                writer.writerow([
+                    escape_csv_formula(label),
+                    escape_csv_formula(masked_handle),
+                    escape_csv_formula(url),
+                ])
+
+    safe_user = re.sub(r"[^A-Za-z0-9._-]", "_", apply_privacy_substitutions(user)) or "target"
+    suffix = "_accumulated" if scope == "accumulated" else ""
+    return f"follow_analysis_{safe_user}{suffix}.csv", buf.getvalue()
+
+
+# Returns a sanitized account-safety and exposure summary for the dashboard status endpoint
+def get_dashboard_exposure_summary() -> Dict[str, Any]:
+    budget = int(IDENTITY_BUDGET_PER_DAY) if IDENTITY_BUDGET_PER_DAY and IDENTITY_BUDGET_PER_DAY > 0 else 0
+    try:
+        record = exposure_snapshot()
+    except Exception:
+        return {
+            "available": False,
+            "date": None,
+            "identities": 0,
+            "budget": budget,
+            "remaining": budget if budget else None,
+            "failures_total": 0,
+            "failures": {},
+            "circuit_breaker_enabled": bool(CIRCUIT_BREAKER),
+            "breaker_tripped": False,
+            "breaker_reason": None,
+        }
+
+    identities = int(record.get("identities", 0) or 0)
+    raw_failures = record.get("failures") if isinstance(record.get("failures"), dict) else {}
+    failures = {str(k): int(v) for k, v in raw_failures.items() if isinstance(v, int) and v > 0}
+    breaker = circuit_breaker_state() if CIRCUIT_BREAKER else None
+    remaining = max(0, budget - identities) if budget else None
+    return {
+        "available": True,
+        "date": record.get("date"),
+        "identities": identities,
+        "budget": budget,
+        "remaining": remaining,
+        "failures_total": sum(failures.values()),
+        "failures": failures,
+        "circuit_breaker_enabled": bool(CIRCUIT_BREAKER),
+        "breaker_tripped": bool(breaker),
+        "breaker_reason": breaker.get("failure_class") if isinstance(breaker, dict) else None,
+    }
+
+
+# Returns candidate directories where downloaded media files for a target may live
+def _target_media_directories(user: str, is_multi: bool = False) -> List[str]:
+    user = normalize_instagram_username(user)
+    dirs: List[str] = []
+    if OUTPUT_DIR:
+        primary_root = os.path.join(OUTPUT_DIR, user) if is_multi else OUTPUT_DIR
+        alternate_root = OUTPUT_DIR if is_multi else os.path.join(OUTPUT_DIR, user)
+        for root in (primary_root, alternate_root):
+            dirs.append(os.path.join(root, "images"))
+            dirs.append(os.path.join(root, "videos"))
+            dirs.append(root)
+    else:
+        dirs.append(os.getcwd())
+    return list(dict.fromkeys(dirs))
+
+
+# Collects downloaded media files for one target and registers opaque /media/<token> URLs
+def get_target_media_gallery(user: str, is_multi: bool = False, kind_filter: str = "all", limit: int = 200) -> List[Dict[str, Any]]:
+    user = normalize_instagram_username(user)
+    pattern = re.compile(
+        rf"^instagram_{re.escape(user)}_(profile_pic|story|post|reel|collab_post|collab_reel)(?:_([0-9A-Za-z_-]+))?\.(jpg|jpeg|png|webp|mp4)$",
+        re.IGNORECASE,
+    )
+    seen_realpaths: set[str] = set()
+    entries: List[Dict[str, Any]] = []
+
+    for directory in _target_media_directories(user, is_multi=is_multi):
+        if not directory or not os.path.isdir(directory):
+            continue
+        try:
+            filenames = os.listdir(directory)
+        except OSError:
+            continue
+        for name in filenames:
+            match = pattern.match(name)
+            if not match:
+                continue
+            raw_kind = match.group(1).lower()
+            suffix = (match.group(2) or "").lower()
+            ext = match.group(3).lower()
+            if suffix in ("tmp", "old"):
+                continue
+            kind = "collab" if raw_kind.startswith("collab_") else raw_kind
+            if kind_filter != "all" and kind != kind_filter:
+                continue
+            full_path = os.path.join(directory, name)
+            if not os.path.isfile(full_path):
+                continue
+            real_path = os.path.realpath(full_path)
+            if real_path in seen_realpaths:
+                continue
+            seen_realpaths.add(real_path)
+            try:
+                st = os.stat(real_path)
+            except OSError:
+                continue
+            token_url = register_dashboard_media_file(real_path)
+            if not token_url:
+                continue
+            media_type = "video" if ext == "mp4" else "image"
+            dt = datetime.fromtimestamp(st.st_mtime, timezone.utc)
+            entries.append({
+                "kind": kind,
+                "media_type": media_type,
+                "url": token_url,
+                "timestamp": dt.isoformat(timespec="seconds"),
+                "mtime": st.st_mtime,
+                "size_bytes": st.st_size,
+            })
+
+    entries.sort(key=lambda item: item["mtime"], reverse=True)
+    return entries[:max(1, limit)]
+
+
+# Classifies a persisted CSV or log event string into a dashboard history category
+def _classify_history_event(event_type_or_msg: str) -> str:
+    text = event_type_or_msg.casefold()
+    if "follower" in text and "following" not in text:
+        return "followers"
+    if "following" in text or "followee" in text or "started following" in text or "stopped following" in text:
+        return "followings"
+    if "story" in text or "stories" in text:
+        return "stories"
+    if "post" in text or "reel" in text or "collab" in text:
+        return "posts"
+    if "bio" in text or "profile pic" in text or "visibility" in text:
+        return "profile"
+    return "system"
+
+
+# Returns candidate persisted CSV and log files for a target without exposing them externally
+def _target_history_files(user: str, is_multi: bool = False) -> Tuple[List[str], List[str]]:
+    user = normalize_instagram_username(user)
+    csv_candidates: List[str] = []
+    log_candidates: List[str] = []
+
+    if CSV_FILE:
+        csv_base = os.path.basename(CSV_FILE)
+        stem, ext = os.path.splitext(csv_base)
+        if OUTPUT_DIR:
+            csv_candidates.append(os.path.join(OUTPUT_DIR, user, "csvs", csv_base))
+            csv_candidates.append(os.path.join(OUTPUT_DIR, "csvs", csv_base))
+        else:
+            if os.path.isabs(CSV_FILE):
+                abs_stem, abs_ext = os.path.splitext(CSV_FILE)
+                csv_candidates.append(f"{abs_stem}_{user}{abs_ext}")
+                csv_candidates.append(CSV_FILE)
+            else:
+                csv_candidates.append(f"{stem}_{user}{ext}")
+                csv_candidates.append(CSV_FILE)
+
+    if OUTPUT_DIR:
+        log_candidates.append(os.path.join(OUTPUT_DIR, user, "logs", "instagram_monitor.log"))
+        if not is_multi:
+            log_candidates.append(os.path.join(OUTPUT_DIR, "logs", "instagram_monitor.log"))
+    else:
+        log_candidates.append(f"instagram_monitor_{user}.log")
+
+    return list(dict.fromkeys(csv_candidates)), list(dict.fromkeys(log_candidates))
+
+
+# Parses a local log timestamp string (e.g. 'Wed 16 Dec 2026, 12:12:36') into a UTC epoch float
+def _parse_log_timestamp_epoch(ts_text: str) -> Optional[float]:
+    cleaned = (ts_text or "").strip()
+    if not cleaned:
+        return None
+    for fmt in (
+        "%a %d %b %Y, %H:%M:%S",
+        "%a %d %b %Y, %I:%M:%S %p",
+        "%a %d %b %y  %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+    ):
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            return dt.astimezone(timezone.utc).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+# Indexes a target's follow timeline events into (epoch, type, partial, handle) tuples per relation for fast history lookup
+def _index_timeline_for_history(user: str, is_multi: bool = False) -> Dict[str, List[Tuple[float, str, bool, str]]]:
+    indexed: Dict[str, List[Tuple[float, str, bool, str]]] = {"followers": [], "followings": []}
+    timeline: Dict[str, Any] = {}
+    for candidate in _follow_timeline_path_candidates(user, is_multi=is_multi):
+        if os.path.isfile(candidate):
+            timeline = _read_follow_timeline_file(candidate)
+            break
+    if not timeline:
+        return indexed
+    for rel in ("followers", "followings"):
+        bucket = timeline.get(rel, {}) if isinstance(timeline.get(rel), dict) else {}
+        rel_list = indexed[rel]
+        for handle, entry in bucket.items():
+            if not isinstance(entry, dict):
+                continue
+            events = entry.get("events") if isinstance(entry.get("events"), list) else []
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                ev_type = str(ev.get("type") or "")
+                if ev_type not in ("added", "removed", "re_added"):
+                    continue
+                ts_raw = str(ev.get("ts") or "")
+                if not ts_raw:
+                    continue
+                try:
+                    epoch = datetime.fromisoformat(ts_raw).timestamp()
+                except ValueError:
+                    continue
+                rel_list.append((epoch, ev_type, bool(ev.get("partial", False)), handle))
+    return indexed
+
+
+# Parses persisted change events from local CSV and log files for configured targets
+def get_persisted_history(
+    targets: Sequence[str],
+    target_filter: str = "",
+    event_type: str = "all",
+    query: str = "",
+    offset: int = 0,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    selected_targets = [target_filter] if target_filter else list(targets)
+    is_multi = len(targets) > 1
+    events: List[Dict[str, Any]] = []
+    seen_keys: set[Tuple[str, str, str]] = set()
+    log_interesting = (
+        "followers number changed",
+        "followings number changed",
+        "added follower",
+        "removed follower",
+        "started following",
+        "stopped following",
+        "bio changed",
+        "profile picture",
+        "visibility changed",
+        "story items",
+        "new story",
+        "newest post",
+        "newest reel",
+        "collab",
+    )
+    log_block_note_tokens = (
+        "list came back with",
+        "incomplete followers list",
+        "incomplete followings list",
+        "timeline harvested",
+    )
+    ts_re = re.compile(r"^Timestamp:\s+(.+?)(?:\s+\(elapsed:.*\))?$")
+    section_re = re.compile(r"^(added|new|removed)\s+(followers|followings)\s*:\s*$", re.IGNORECASE)
+    bullet_re = re.compile(r"^-\s+([A-Za-z0-9._]+)(?:\s+\[|$)")
+
+    for target in selected_targets:
+        try:
+            user = normalize_instagram_username(target)
+        except ValueError:
+            continue
+        csv_paths, log_paths = _target_history_files(user, is_multi=is_multi)
+        display_user = apply_privacy_substitutions(user)
+        raw_target_val = user if display_user == user else display_user
+        tl_index = _index_timeline_for_history(user, is_multi=is_multi)
+
+        for csv_path in csv_paths:
+            if not os.path.isfile(csv_path):
+                continue
+            try:
+                with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
+                    for row in csv.DictReader(f):
+                        raw_date = (row.get("Date") or "").strip()
+                        raw_type = (row.get("Type") or "").strip()
+                        raw_old = (row.get("Old") or "").strip()
+                        raw_new = (row.get("New") or "").strip()
+                        if not raw_type:
+                            continue
+                        if raw_old and raw_new:
+                            message = f"{raw_type}: {raw_old} -> {raw_new}"
+                        elif raw_new:
+                            message = f"{raw_type}: {raw_new}"
+                        elif raw_old:
+                            message = f"{raw_type}: {raw_old}"
+                        else:
+                            message = raw_type
+                        masked_msg = apply_privacy_substitutions(message)
+                        cat = _classify_history_event(raw_type)
+                        dedup_key = (user, raw_date, masked_msg)
+                        if dedup_key in seen_keys:
+                            continue
+                        seen_keys.add(dedup_key)
+                        events.append({
+                            "timestamp": raw_date,
+                            "target": display_user,
+                            "raw_target": raw_target_val,
+                            "category": cat,
+                            "source": "csv",
+                            "message": masked_msg,
+                        })
+            except OSError:
+                continue
+
+        for log_path in log_paths:
+            if not os.path.isfile(log_path):
+                continue
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                    # Read bounded tail to stay fast on long-lived logs
+                    lines = f.readlines()[-6000:]
+            except OSError:
+                continue
+            pending: List[str] = []
+            block_added: Dict[str, List[str]] = {"followers": [], "followings": []}
+            block_removed: Dict[str, List[str]] = {"followers": [], "followings": []}
+            block_notes: List[str] = []
+            active_section: Optional[Tuple[str, str]] = None
+
+            for raw_line in lines:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                m = ts_re.match(line)
+                if m:
+                    ts_text = m.group(1).strip()
+                    ts_epoch = _parse_log_timestamp_epoch(ts_text)
+                    for item_line in pending:
+                        masked_msg = apply_privacy_substitutions(item_line)
+                        cat = _classify_history_event(item_line)
+                        dedup_key = (user, ts_text, masked_msg)
+                        if dedup_key in seen_keys:
+                            continue
+                        seen_keys.add(dedup_key)
+                        ev_entry: Dict[str, Any] = {
+                            "timestamp": ts_text,
+                            "target": display_user,
+                            "raw_target": raw_target_val,
+                            "category": cat,
+                            "source": "log",
+                            "message": masked_msg,
+                        }
+                        if cat in ("followers", "followings"):
+                            added_list = list(dict.fromkeys(block_added[cat]))
+                            removed_list = list(dict.fromkeys(block_removed[cat]))
+                            harvested_list: List[str] = []
+                            rel_notes = [
+                                n for n in block_notes
+                                if (cat == "followers" and "follower" in n.casefold() and "following" not in n.casefold())
+                                or (cat == "followings" and "following" in n.casefold())
+                            ]
+                            has_partial_note = any(
+                                ("list came back with" in n.casefold() or "incomplete" in n.casefold() or "harvested" in n.casefold())
+                                for n in rel_notes
+                            )
+                            # Cross-match timeline events recorded during this exact iteration window
+                            if ts_epoch is not None and (not added_list and not removed_list):
+                                window_added: List[str] = []
+                                window_removed: List[str] = []
+                                window_harvested: List[str] = []
+                                for ev_ep, ev_t, ev_p, h in tl_index.get(cat, []):
+                                    if abs(ev_ep - ts_epoch) <= 180:
+                                        if ev_t in ("added", "re_added"):
+                                            if has_partial_note or ev_p:
+                                                if ev_t == "added":
+                                                    window_harvested.append(h)
+                                            else:
+                                                window_added.append(h)
+                                        elif ev_t == "removed" and not ev_p:
+                                            window_removed.append(h)
+                                added_list = sorted(set(window_added))
+                                removed_list = sorted(set(window_removed))
+                                harvested_list = sorted(set(window_harvested))
+
+                            if added_list or removed_list or harvested_list or rel_notes:
+                                ev_entry["details"] = {
+                                    "relation": cat,
+                                    "added": [apply_privacy_substitutions(h) for h in added_list[:200]],
+                                    "added_total": len(added_list),
+                                    "removed": [apply_privacy_substitutions(h) for h in removed_list[:200]],
+                                    "removed_total": len(removed_list),
+                                    "harvested": [apply_privacy_substitutions(h) for h in harvested_list[:200]],
+                                    "harvested_total": len(harvested_list),
+                                    "notes": [apply_privacy_substitutions(n) for n in rel_notes],
+                                    "partial": bool(has_partial_note),
+                                }
+                        events.append(ev_entry)
+                    pending = []
+                    block_added = {"followers": [], "followings": []}
+                    block_removed = {"followers": [], "followings": []}
+                    block_notes = []
+                    active_section = None
+                    continue
+
+                if line.startswith("─"):
+                    active_section = None
+                    continue
+
+                sec_m = section_re.match(line)
+                if sec_m:
+                    kind_word = sec_m.group(1).casefold()
+                    rel_word = sec_m.group(2).casefold()
+                    active_section = ("removed" if kind_word == "removed" else "added", rel_word)
+                    continue
+
+                if active_section is not None and line.startswith("- "):
+                    bm = bullet_re.match(line)
+                    if bm:
+                        handle_name = bm.group(1).strip().lower()
+                        sec_kind, sec_rel = active_section
+                        if sec_kind == "added":
+                            block_added[sec_rel].append(handle_name)
+                        else:
+                            block_removed[sec_rel].append(handle_name)
+                    continue
+
+                if line.startswith("* "):
+                    active_section = None
+                    body = line[2:].strip()
+                    lower_body = body.casefold()
+                    if any(token in lower_body for token in log_interesting):
+                        pending.append(body)
+                    if any(token in lower_body for token in log_block_note_tokens):
+                        block_notes.append(body)
+                else:
+                    active_section = None
+
+    # Reverse chronological order (newest appended lines first)
+    events.reverse()
+    if event_type != "all":
+        events = [e for e in events if e["category"] == event_type]
+    if query:
+        needle = query.casefold()
+
+        def _matches_history_query(ev: Dict[str, Any]) -> bool:
+            if needle in ev["message"].casefold() or needle in ev["target"].casefold():
+                return True
+            det = ev.get("details")
+            if isinstance(det, dict):
+                for bucket_key in ("added", "removed", "harvested"):
+                    if any(needle in str(h).casefold() for h in (det.get(bucket_key) or [])):
+                        return True
+            return False
+
+        events = [e for e in events if _matches_history_query(e)]
+
+    total = len(events)
+    page = events[offset:offset + limit]
+    return {
+        "items": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": (offset + len(page)) < total,
+    }
+
+
+# Atomically writes a JSON file with owner-only permissions on POSIX systems
+def _atomic_write_json_private(path: str, payload: Any) -> None:
+    destination = os.path.abspath(path)
+    destination_dir = os.path.dirname(destination)
+    os.makedirs(destination_dir, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=destination_dir,
+            prefix=f".{os.path.basename(destination)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary_path = handle.name
+            json.dump(payload, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name == "posix":
+            try:
+                os.chmod(temporary_path, 0o600)
+            except OSError:
+                pass
+        os.replace(temporary_path, destination)
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            try:
+                os.remove(temporary_path)
+            except OSError:
+                pass
+
+
+# Returns the follow-timeline file path matching the saved follow-list layout
+def _follow_timeline_path(user: str, is_multi: bool = False) -> str:
+    followers_file, _ = get_follow_list_paths(user, is_multi=is_multi)
+    return os.path.join(os.path.dirname(followers_file), f"instagram_{normalize_instagram_username(user)}_follow_timeline.json")
+
+
+# Returns candidate follow-timeline paths for both single-target and multi-target layouts
+def _follow_timeline_path_candidates(user: str, is_multi: bool = False) -> List[str]:
+    primary = _follow_timeline_path(user, is_multi=is_multi)
+    alternate = _follow_timeline_path(user, is_multi=not is_multi)
+    return list(dict.fromkeys((primary, alternate)))
+
+
+# Reads a follow-timeline JSON file or returns an empty structure when absent or invalid
+def _read_follow_timeline_file(path: str) -> Dict[str, Any]:
+    empty: Dict[str, Any] = {"version": 1, "followers": {}, "followings": {}, "cutoffs": {}, "scan_history": {}}
+    if not os.path.isfile(path):
+        return empty
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    followers = data.get("followers") if isinstance(data.get("followers"), dict) else {}
+    followings = data.get("followings") if isinstance(data.get("followings"), dict) else {}
+    cutoffs = data.get("cutoffs") if isinstance(data.get("cutoffs"), dict) else {}
+    scan_history = data.get("scan_history") if isinstance(data.get("scan_history"), dict) else {}
+    return {"version": 1, "followers": followers, "followings": followings, "cutoffs": cutoffs, "scan_history": scan_history}
+
+
+# Updates one relation (followers or followings) in a follow-timeline JSON file from a snapshot
+def record_follow_timeline_snapshot(
+    timeline_path: str,
+    relation: str,
+    usernames: Any,
+    reported_count: int = 0,
+    timestamp_iso: Optional[str] = None,
+    additive_only: bool = False,
+) -> Dict[str, Any]:
+    if relation not in ("followers", "followings"):
+        raise ValueError(f"Unsupported timeline relation '{relation}'")
+    ts = timestamp_iso or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    clean_set: set[str] = set()
+    for raw in usernames:
+        try:
+            clean_set.add(normalize_instagram_username(str(raw)))
+        except ValueError:
+            continue
+    is_partial = bool(additive_only or (reported_count and len(clean_set) < max(0, int(reported_count) - 10)))
+
+    with FOLLOW_TIMELINE_LOCK:
+        timeline = _read_follow_timeline_file(timeline_path)
+        bucket: Dict[str, Any] = timeline[relation]
+        is_initial = len(bucket) == 0
+
+        for handle in sorted(clean_set):
+            entry = bucket.get(handle)
+            if not isinstance(entry, dict):
+                ev_type = "first_seen" if is_initial else "added"
+                bucket[handle] = {
+                    "first_seen": ts,
+                    "last_seen": ts,
+                    "status": "active",
+                    "seen_count": 1,
+                    "missed_streak": 0,
+                    "removed_count": 0,
+                    "refollow_count": 0,
+                    "last_event": ev_type,
+                    "last_event_ts": ts,
+                    "events": [{"type": ev_type, "ts": ts, "partial": is_partial}],
+                }
+            else:
+                was_removed = entry.get("status") == "removed"
+                entry["last_seen"] = ts
+                entry["seen_count"] = int(entry.get("seen_count", 0)) + 1
+                entry["missed_streak"] = 0
+                entry["status"] = "active"
+                if was_removed:
+                    entry["refollow_count"] = int(entry.get("refollow_count", 0)) + 1
+                    entry["last_event"] = "re_added"
+                    entry["last_event_ts"] = ts
+                    events = entry.get("events") if isinstance(entry.get("events"), list) else []
+                    events.append({"type": "re_added", "ts": ts, "partial": is_partial})
+                    entry["events"] = events[-FOLLOW_TIMELINE_MAX_EVENTS_PER_HANDLE:]
+
+        if not is_initial and not additive_only:
+            for handle, entry in bucket.items():
+                if not isinstance(entry, dict) or handle in clean_set:
+                    continue
+                if entry.get("status") == "active":
+                    entry["status"] = "removed"
+                    entry["missed_streak"] = 1
+                    entry["removed_count"] = int(entry.get("removed_count", 0)) + 1
+                    entry["last_event"] = "removed"
+                    entry["last_event_ts"] = ts
+                    events = entry.get("events") if isinstance(entry.get("events"), list) else []
+                    events.append({"type": "removed", "ts": ts, "partial": is_partial})
+                    entry["events"] = events[-FOLLOW_TIMELINE_MAX_EVENTS_PER_HANDLE:]
+                elif entry.get("status") == "removed":
+                    entry["missed_streak"] = int(entry.get("missed_streak", 0)) + 1
+                    if not is_partial:
+                        # A complete snapshot confirms the removal even if earlier misses were partial
+                        events = entry.get("events") if isinstance(entry.get("events"), list) else []
+                        if events and isinstance(events[-1], dict) and events[-1].get("type") == "removed":
+                            events[-1]["partial"] = False
+
+        # Record substantial scan timestamps (>= 50% coverage) so we can detect accounts absent from 5+ consecutive partial REST scans
+        min_substantial = max(5, int(int(reported_count or 0) * 0.5)) if reported_count else max(5, int(len(bucket) * 0.5))
+        if len(clean_set) >= min_substantial:
+            scan_hist = timeline.setdefault("scan_history", {})
+            if isinstance(scan_hist, dict):
+                rel_scans = scan_hist.get(relation)
+                if not isinstance(rel_scans, list):
+                    rel_scans = []
+                if ts not in rel_scans:
+                    rel_scans.append(ts)
+                rel_scans = sorted(set(str(x) for x in rel_scans if x))[-30:]
+                scan_hist[relation] = rel_scans
+
+        # Automatically lock the first complete snapshot as the clean baseline cutoff when none exists yet
+        cutoffs = timeline.setdefault("cutoffs", {})
+        if not is_partial and not additive_only and relation not in cutoffs:
+            cutoffs[relation] = {
+                "ts": ts,
+                "source": "complete",
+                "base_count": len(clean_set),
+            }
+
+        _atomic_write_json_private(timeline_path, timeline)
+        return timeline
+
+
+# Infers target and relation from a saved baseline filename and updates its sibling timeline
+def _record_timeline_from_baseline_path(
+    baseline_path: str,
+    reported_count: int,
+    usernames: Any,
+    additive_only: bool = False,
+) -> None:
+    name = os.path.basename(baseline_path)
+    match = re.fullmatch(r"instagram_([A-Za-z0-9._]+)_(followers|followings)\.json", name)
+    if not match:
+        return
+    user = normalize_instagram_username(match.group(1))
+    relation = match.group(2)
+    timeline_path = os.path.join(os.path.dirname(baseline_path), f"instagram_{user}_follow_timeline.json")
+    record_follow_timeline_snapshot(
+        timeline_path,
+        relation,
+        usernames,
+        reported_count=reported_count,
+        additive_only=additive_only,
+    )
+
+
+# Harvests newly discovered handles from an incomplete or shrinking scan into the timeline without marking removals
+def _harvest_partial_follow_timeline(
+    baseline_path: str,
+    reported_count: int,
+    usernames: Any,
+    user: str = "",
+    kind: str = "",
+) -> int:
+    if not usernames or not baseline_path:
+        return 0
+    destination = os.path.abspath(baseline_path)
+    name = os.path.basename(destination)
+    match = re.fullmatch(r"instagram_([A-Za-z0-9._]+)_(followers|followings)\.json", name)
+    if not match:
+        return 0
+    target_user = normalize_instagram_username(match.group(1))
+    relation = match.group(2)
+    timeline_path = os.path.join(os.path.dirname(destination), f"instagram_{target_user}_follow_timeline.json")
+    try:
+        # Seed from an existing baseline file first so already-saved handles keep their baseline timestamp
+        if not os.path.isfile(timeline_path) and os.path.isfile(destination):
+            saved_reported, saved_handles, status = load_saved_follow_list(destination)
+            if status == "ok" and saved_handles:
+                saved_ts = _follow_list_saved_at(destination) or datetime.now(timezone.utc).isoformat(timespec="seconds")
+                record_follow_timeline_snapshot(
+                    timeline_path,
+                    relation,
+                    saved_handles,
+                    reported_count=saved_reported,
+                    timestamp_iso=saved_ts,
+                )
+
+        before_timeline = _read_follow_timeline_file(timeline_path)
+        before_bucket = before_timeline.get(relation, {})
+        before_keys = set(before_bucket.keys()) if isinstance(before_bucket, dict) else set()
+        before_count = len(before_keys)
+
+        after_timeline = record_follow_timeline_snapshot(
+            timeline_path,
+            relation,
+            usernames,
+            reported_count=reported_count,
+            additive_only=True,
+        )
+        after_bucket = after_timeline.get(relation, {})
+        after_keys = set(after_bucket.keys()) if isinstance(after_bucket, dict) else set()
+        after_count = len(after_keys)
+        new_handles = sorted(after_keys - before_keys)
+        added = max(0, after_count - before_count)
+        if added > 0:
+            label = kind or relation
+            preview_names = ", ".join(new_handles[:15])
+            suffix = f" (+{len(new_handles) - 15} more)" if len(new_handles) > 15 else ""
+            msg = f"Timeline harvested {added} newly discovered {label} handle(s) from incomplete scan ({after_count} tracked): {preview_names}{suffix}"
+            print(f"* {msg}")
+            log_activity(msg, user=user or target_user, level='system')
+        return added
+    except Exception as e:
+        debug_print("Partial follow timeline harvest", error=sanitize_dashboard_error_text(e))
+        return 0
+
+
+# Loads an existing follow timeline or seeds it from the newest saved follower/following snapshots
+def _load_or_seed_follow_timeline(user: str, is_multi: bool = False) -> Dict[str, Any]:
+    user = normalize_instagram_username(user)
+    for candidate in _follow_timeline_path_candidates(user, is_multi=is_multi):
+        if os.path.isfile(candidate):
+            return _read_follow_timeline_file(candidate)
+
+    # Seed from already-saved JSON snapshots without making any network requests
+    timeline_path = _follow_timeline_path(user, is_multi=is_multi)
+    seeded = {"version": 1, "followers": {}, "followings": {}}
+    for f_path, g_path in get_follow_list_path_candidates(user, is_multi=is_multi):
+        found_any = False
+        for relation, list_path in (("followers", f_path), ("followings", g_path)):
+            reported, handles, status = load_saved_follow_list(list_path)
+            if status == "ok":
+                found_any = True
+                ts = _follow_list_saved_at(list_path) or datetime.now(timezone.utc).isoformat(timespec="seconds")
+                seeded = record_follow_timeline_snapshot(
+                    os.path.join(os.path.dirname(list_path), f"instagram_{user}_follow_timeline.json"),
+                    relation,
+                    handles,
+                    reported_count=reported,
+                    timestamp_iso=ts,
+                )
+        if found_any:
+            return seeded
+    return _read_follow_timeline_file(timeline_path)
+
+
+# Returns whether a timeline entry represents an active (or only partially omitted) handle
+def _timeline_entry_is_effectively_present(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    status = entry.get("status")
+    if status == "active":
+        return True
+    if status == "removed":
+        events = entry.get("events") if isinstance(entry.get("events"), list) else []
+        last_ev = events[-1] if events and isinstance(events[-1], dict) else {}
+        return bool(last_ev.get("partial", False))
+    return False
+
+
+# Annotates displayed timeline rows with other configured targets that also follow or are followed by the same handle
+def _attach_timeline_cross_target_overlap(
+    page_items: List[Dict[str, Any]],
+    all_targets: List[str],
+    is_multi: bool,
+    preloaded_timelines: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> None:
+    if not page_items or len(all_targets) < 2:
+        return
+    timelines: Dict[str, Dict[str, Any]] = dict(preloaded_timelines or {})
+    for target in all_targets:
+        try:
+            norm = normalize_instagram_username(target)
+        except ValueError:
+            continue
+        if norm not in timelines:
+            loaded: Dict[str, Any] = {"version": 1, "followers": {}, "followings": {}, "cutoffs": {}}
+            for candidate in _follow_timeline_path_candidates(norm, is_multi=is_multi):
+                if os.path.isfile(candidate):
+                    loaded = _read_follow_timeline_file(candidate)
+                    break
+            timelines[norm] = loaded
+
+    for item in page_items:
+        raw_handle = item.get("raw_handle") or ""
+        raw_target = item.get("raw_target") or ""
+        if not raw_handle:
+            continue
+        overlaps: List[Dict[str, Any]] = []
+        for other_user, other_tl in timelines.items():
+            if other_user == raw_target:
+                continue
+            rels: List[str] = []
+            if _timeline_entry_is_effectively_present(other_tl.get("followers", {}).get(raw_handle)):
+                rels.append("followers")
+            if _timeline_entry_is_effectively_present(other_tl.get("followings", {}).get(raw_handle)):
+                rels.append("followings")
+            if rels:
+                overlaps.append({
+                    "target": apply_privacy_substitutions(other_user),
+                    "relations": rels,
+                })
+        if overlaps:
+            item["also_in_targets"] = overlaps
+
+
+# Collects chronological timeline rows and summary metrics for one target timeline dict
+def _collect_timeline_rows(
+    user: str,
+    timeline: Dict[str, Any],
+    relations: Tuple[str, ...],
+    event_filter: str,
+    hide_partial: bool,
+    needle: str,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    masked_user = apply_privacy_substitutions(user)
+    raw_target = user if masked_user == user else masked_user
+    total_tracked = 0
+    active_count = 0
+    added_count = 0
+    removed_count = 0
+    refollow_count = 0
+    rows: List[Dict[str, Any]] = []
+
+    for rel in relations:
+        bucket = timeline.get(rel, {})
+        if not isinstance(bucket, dict):
+            continue
+        for handle, entry in bucket.items():
+            if not isinstance(entry, dict):
+                continue
+            total_tracked += 1
+            if _timeline_entry_is_effectively_present(entry):
+                active_count += 1
+            masked_handle = apply_privacy_substitutions(handle)
+            events = entry.get("events") if isinstance(entry.get("events"), list) else []
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                ev_type = str(ev.get("type") or "first_seen")
+                ev_partial = bool(ev.get("partial", False))
+                missed_streak = int(entry.get("missed_streak", 0) or 0)
+                # Only complete snapshots confirm an unfollow; partial REST omissions are never declared unfollows
+                is_confirmed_removed = bool(ev_type == "removed" and not ev_partial)
+                if ev_type == "added":
+                    added_count += 1
+                elif ev_type == "removed":
+                    if not (hide_partial and ev_partial):
+                        removed_count += 1
+                elif ev_type == "re_added":
+                    if not (hide_partial and ev_partial):
+                        refollow_count += 1
+
+                if hide_partial and ev_partial and ev_type in ("removed", "re_added"):
+                    continue
+                if event_filter != "all" and ev_type != event_filter:
+                    continue
+                if needle and needle not in masked_handle.casefold() and needle not in masked_user.casefold():
+                    continue
+                rows.append({
+                    "target": masked_user,
+                    "raw_target": raw_target,
+                    "handle": masked_handle,
+                    "raw_handle": handle if masked_handle == handle else masked_handle,
+                    "relation": rel,
+                    "type": ev_type,
+                    "ts": str(ev.get("ts") or ""),
+                    "partial": ev_partial,
+                    "missed_streak": missed_streak,
+                    "likely_removed": is_confirmed_removed,
+                    "first_seen": entry.get("first_seen"),
+                    "last_seen": entry.get("last_seen"),
+                    "status": entry.get("status", "active"),
+                    "removed_count": int(entry.get("removed_count", 0)),
+                    "refollow_count": int(entry.get("refollow_count", 0)),
+                })
+
+    summary = {
+        "total_tracked": total_tracked,
+        "active_count": active_count,
+        "added_count": added_count,
+        "removed_count": removed_count,
+        "refollow_count": refollow_count,
+    }
+    return rows, summary
+
+
+# Queries and paginates chronological follow/unfollow/re-follow events for one target
+def query_follow_timeline(
+    user: str,
+    relation: str = "all",
+    event_filter: str = "all",
+    hide_partial: bool = False,
+    query: str = "",
+    offset: int = 0,
+    limit: int = 50,
+    is_multi: bool = False,
+    all_targets: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    user = normalize_instagram_username(user)
+    timeline = _load_or_seed_follow_timeline(user, is_multi=is_multi)
+    relations: Tuple[str, ...] = ("followers", "followings") if relation == "all" else (relation,)
+    needle = query.casefold() if query else ""
+
+    rows, summary = _collect_timeline_rows(user, timeline, relations, event_filter, hide_partial, needle)
+    rows.sort(key=lambda r: (r["ts"], r["handle"]), reverse=True)
+    total = len(rows)
+    page = rows[offset:offset + limit]
+    for item in page:
+        avatar_url = get_cached_avatar_url(item["raw_handle"])
+        if avatar_url:
+            item["avatar_url"] = avatar_url
+    _attach_timeline_cross_target_overlap(
+        page,
+        all_targets or [],
+        is_multi=is_multi,
+        preloaded_timelines={user: timeline},
+    )
+    return {
+        "user": apply_privacy_substitutions(user),
+        "relation": relation,
+        "event": event_filter,
+        "hide_partial": hide_partial,
+        "query": query,
+        "summary": summary,
+        "items": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": (offset + len(page)) < total,
+    }
+
+
+# Queries a unified chronological follow timeline across all configured targets with cross-target overlap
+def query_all_targets_follow_timeline(
+    targets: List[str],
+    relation: str = "all",
+    event_filter: str = "all",
+    hide_partial: bool = False,
+    query: str = "",
+    offset: int = 0,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    is_multi = len(targets) > 1
+    relations: Tuple[str, ...] = ("followers", "followings") if relation == "all" else (relation,)
+    needle = query.casefold() if query else ""
+
+    combined_rows: List[Dict[str, Any]] = []
+    combined_summary = {
+        "total_tracked": 0,
+        "active_count": 0,
+        "added_count": 0,
+        "removed_count": 0,
+        "refollow_count": 0,
+    }
+    preloaded: Dict[str, Dict[str, Any]] = {}
+
+    for raw_target in targets:
+        try:
+            user = normalize_instagram_username(raw_target)
+        except ValueError:
+            continue
+        timeline = _load_or_seed_follow_timeline(user, is_multi=is_multi)
+        preloaded[user] = timeline
+        rows, summary = _collect_timeline_rows(user, timeline, relations, event_filter, hide_partial, needle)
+        combined_rows.extend(rows)
+        for key in combined_summary:
+            combined_summary[key] += summary[key]
+
+    combined_rows.sort(key=lambda r: (r["ts"], r["target"], r["handle"]), reverse=True)
+    total = len(combined_rows)
+    page = combined_rows[offset:offset + limit]
+    for item in page:
+        avatar_url = get_cached_avatar_url(item["raw_handle"])
+        if avatar_url:
+            item["avatar_url"] = avatar_url
+    _attach_timeline_cross_target_overlap(
+        page,
+        list(preloaded.keys()),
+        is_multi=is_multi,
+        preloaded_timelines=preloaded,
+    )
+    return {
+        "user": "all",
+        "relation": relation,
+        "event": event_filter,
+        "hide_partial": hide_partial,
+        "query": query,
+        "summary": combined_summary,
+        "items": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": (offset + len(page)) < total,
+    }
+
+
+# Returns the full recorded lifecycle of a single handle across a target's followers and followings
+def get_follow_timeline_handle_detail(user: str, handle: str, is_multi: bool = False) -> Dict[str, Any]:
+    user = normalize_instagram_username(user)
+    handle = normalize_instagram_username(handle)
+    timeline = _load_or_seed_follow_timeline(user, is_multi=is_multi)
+    result: Dict[str, Any] = {
+        "user": apply_privacy_substitutions(user),
+        "handle": apply_privacy_substitutions(handle),
+        "avatar_url": get_cached_avatar_url(handle),
+        "followers": None,
+        "followings": None,
+    }
+    for rel in ("followers", "followings"):
+        entry = timeline.get(rel, {}).get(handle)
+        if isinstance(entry, dict):
+            result[rel] = {
+                "first_seen": entry.get("first_seen"),
+                "last_seen": entry.get("last_seen"),
+                "status": entry.get("status"),
+                "seen_count": int(entry.get("seen_count", 0)),
+                "missed_streak": int(entry.get("missed_streak", 0) or 0),
+                "removed_count": int(entry.get("removed_count", 0)),
+                "refollow_count": int(entry.get("refollow_count", 0)),
+                "events": list(entry.get("events") or []),
+            }
+    return result
+
+
+# Returns the local file path used to persist the last known web dashboard snapshot across restarts
+def _dashboard_state_path() -> str:
+    return os.path.join(OUTPUT_DIR, DASHBOARD_STATE_FILENAME) if OUTPUT_DIR else DASHBOARD_STATE_FILENAME
+
+
+# Persists recent target counts, deltas, latest updates and activity feed so restarts hydrate immediately
+def save_web_dashboard_state() -> bool:
+    persisted_keys = (
+        'followers', 'following', 'posts', 'reels', 'stories', 'is_private', 'full_name', 'bio',
+        'last_checked', 'last_checked_ts', 'added', 'last_post', 'last_reel', 'last_story',
+        'fetched_updates', 'followers_delta', 'following_delta', 'posts_delta', 'reels_delta',
+    )
+    with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
+        raw_targets = WEB_DASHBOARD_DATA.get('targets') or {}
+        targets_snapshot: Dict[str, Any] = {}
+        for user, t_data in raw_targets.items():
+            if not isinstance(t_data, dict):
+                continue
+            entry = {k: copy.deepcopy(t_data[k]) for k in persisted_keys if k in t_data and t_data[k] is not None}
+            if entry:
+                targets_snapshot[user] = entry
+        activities_snapshot = [
+            {
+                'time': item.get('time'),
+                'message': item.get('message'),
+                'level': item.get('level', 'system'),
+                'details': item.get('details'),
+            }
+            for item in (WEB_DASHBOARD_DATA.get('activities') or [])[:50]
+            if isinstance(item, dict)
+        ]
+        payload = {
+            'version': 1,
+            'saved_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            'check_count': WEB_DASHBOARD_DATA.get('check_count', 0),
+            'last_check': WEB_DASHBOARD_DATA.get('last_check'),
+            'targets': targets_snapshot,
+            'activities': activities_snapshot,
+        }
+    with DASHBOARD_STATE_LOCK:
+        try:
+            _atomic_write_json_private(_dashboard_state_path(), payload)
+            return True
+        except Exception as e:
+            debug_print("Dashboard state save", error=sanitize_dashboard_error_text(e))
+            return False
+
+
+# Hydrates dashboard targets and recent activity from the persisted state file and saved follow-list snapshots
+def hydrate_web_dashboard_from_disk(target_names: Optional[Any] = None, is_multi: Optional[bool] = None) -> None:
+    saved_state: Dict[str, Any] = {}
+    state_path = _dashboard_state_path()
+    if os.path.isfile(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict):
+                saved_state = loaded
+        except Exception as e:
+            debug_print("Dashboard state load", error=sanitize_dashboard_error_text(e))
+
+    saved_targets = saved_state.get('targets') if isinstance(saved_state.get('targets'), dict) else {}
+    saved_activities = saved_state.get('activities') if isinstance(saved_state.get('activities'), list) else []
+
+    with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
+        if 'targets' not in WEB_DASHBOARD_DATA or not isinstance(WEB_DASHBOARD_DATA['targets'], dict):
+            WEB_DASHBOARD_DATA['targets'] = {}
+        active_targets = list(target_names) if target_names is not None else list(WEB_DASHBOARD_DATA['targets'].keys())
+        multi_flag = (len(WEB_DASHBOARD_DATA['targets']) > 1) if is_multi is None else bool(is_multi)
+
+        if target_names is None:
+            if not WEB_DASHBOARD_DATA.get('check_count') and isinstance(saved_state.get('check_count'), int):
+                WEB_DASHBOARD_DATA['check_count'] = saved_state['check_count']
+            if not WEB_DASHBOARD_DATA.get('last_check') and saved_state.get('last_check'):
+                WEB_DASHBOARD_DATA['last_check'] = saved_state['last_check']
+            if not WEB_DASHBOARD_DATA.get('activities') and saved_activities:
+                WEB_DASHBOARD_DATA['activities'] = copy.deepcopy(saved_activities[:50])
+
+        for user in active_targets:
+            t_obj = WEB_DASHBOARD_DATA['targets'].setdefault(user, {})
+            cached = saved_targets.get(user)
+            if isinstance(cached, dict):
+                for key, value in cached.items():
+                    if key == 'status':
+                        continue
+                    if t_obj.get(key) is None and value is not None:
+                        t_obj[key] = copy.deepcopy(value)
+
+            # Fallback to saved follow-list JSON baselines when no dashboard state cache existed yet
+            if t_obj.get('followers') is None or t_obj.get('following') is None:
+                try:
+                    norm_user = normalize_instagram_username(user)
+                except ValueError:
+                    continue
+                latest_mtime = float(t_obj.get('last_checked_ts') or 0)
+                for f_path, g_path in get_follow_list_path_candidates(norm_user, is_multi=multi_flag):
+                    found_any = False
+                    if t_obj.get('followers') is None:
+                        reported, handles, status = load_saved_follow_list(f_path)
+                        if status == "ok":
+                            t_obj['followers'] = reported if reported else len(handles)
+                            found_any = True
+                            try:
+                                latest_mtime = max(latest_mtime, os.path.getmtime(f_path))
+                            except OSError:
+                                pass
+                    if t_obj.get('following') is None:
+                        reported, handles, status = load_saved_follow_list(g_path)
+                        if status == "ok":
+                            t_obj['following'] = reported if reported else len(handles)
+                            found_any = True
+                            try:
+                                latest_mtime = max(latest_mtime, os.path.getmtime(g_path))
+                            except OSError:
+                                pass
+                    if found_any:
+                        break
+                if latest_mtime > 0 and not t_obj.get('last_checked'):
+                    t_obj['last_checked_ts'] = latest_mtime
+                    try:
+                        t_obj['last_checked'] = get_squeezed_date_from_ts(latest_mtime, show_seconds=DASHBOARD_SHOW_CHECK_SECONDS)
+                    except Exception:
+                        pass
+                if latest_mtime > 0 and not WEB_DASHBOARD_DATA.get('last_check'):
+                    try:
+                        WEB_DASHBOARD_DATA['last_check'] = get_squeezed_date_from_ts(latest_mtime, show_seconds=DASHBOARD_SHOW_CHECK_SECONDS)
+                    except Exception:
+                        pass
+
+
+# Summarizes how a changed handle stands on the opposite side (followers vs followings)
+def _describe_other_side(other_bucket: Dict[str, Any], handle: str) -> Dict[str, Any]:
+    other_entry = other_bucket.get(handle)
+    if not isinstance(other_entry, dict):
+        return {"status": "never"}
+    other_status = other_entry.get("status")
+    other_events = other_entry.get("events") if isinstance(other_entry.get("events"), list) else []
+    other_last_ev = other_events[-1] if other_events and isinstance(other_events[-1], dict) else {}
+    other_streak = int(other_entry.get("missed_streak", 0) or 0)
+    other_partial = bool(other_last_ev.get("partial", False))
+    if other_status == "active" or (other_status == "removed" and other_partial):
+        return {
+            "status": "mutual",
+            "first_seen": other_entry.get("first_seen"),
+            "last_seen": other_entry.get("last_seen"),
+            "ts": other_entry.get("first_seen"),
+        }
+    if other_status == "removed":
+        return {
+            "status": "unfollowed",
+            "ts": other_entry.get("last_event_ts") or other_last_ev.get("ts"),
+            "first_seen": other_entry.get("first_seen"),
+            "last_seen": other_entry.get("last_seen"),
+            "missed_streak": other_streak,
+            "partial": other_partial,
+            "likely_removed": True,
+        }
+    return {"status": "never"}
+
+
+# Sets or clears the baseline cutoff timestamp so change pills count only diffs after the chosen base
+def set_follow_timeline_cutoff(
+    user: str,
+    relation: str = "all",
+    clear: bool = False,
+    is_multi: bool = False,
+    timestamp_iso: Optional[str] = None,
+) -> Dict[str, Any]:
+    user = normalize_instagram_username(user)
+    if relation not in ("all", "followers", "followings"):
+        raise ValueError(f"Unsupported timeline relation '{relation}'")
+
+    # Ensure the timeline exists (seeding from saved JSON baselines if needed) before writing cutoff metadata
+    _load_or_seed_follow_timeline(user, is_multi=is_multi)
+    timeline_path = _follow_timeline_path(user, is_multi=is_multi)
+    for candidate in _follow_timeline_path_candidates(user, is_multi=is_multi):
+        if os.path.isfile(candidate):
+            timeline_path = candidate
+            break
+
+    ts = timestamp_iso or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    relations = ("followers", "followings") if relation == "all" else (relation,)
+
+    with FOLLOW_TIMELINE_LOCK:
+        timeline = _read_follow_timeline_file(timeline_path)
+        cutoffs = timeline.setdefault("cutoffs", {})
+        for rel in relations:
+            if clear:
+                cutoffs.pop(rel, None)
+            else:
+                bucket = timeline.get(rel, {}) if isinstance(timeline.get(rel), dict) else {}
+                active_count = sum(
+                    1
+                    for entry in bucket.values()
+                    if _timeline_entry_is_effectively_present(entry)
+                )
+                cutoffs[rel] = {
+                    "ts": ts,
+                    "source": "manual",
+                    "base_count": active_count,
+                }
+        _atomic_write_json_private(timeline_path, timeline)
+        result_cutoffs = copy.deepcopy(cutoffs)
+
+    # Invalidate cached status summaries for this timeline file
+    for key in [k for k in list(_DASHBOARD_FOLLOW_CHANGES_CACHE.keys()) if k.startswith(f"{timeline_path}:")]:
+        _DASHBOARD_FOLLOW_CHANGES_CACHE.pop(key, None)
+    return result_cutoffs
+
+
+# Resolves the explicit or inferred complete-snapshot cutoff for one timeline relation
+def _resolve_relation_cutoff(timeline: Dict[str, Any], relation: str) -> Optional[Dict[str, Any]]:
+    cutoffs = timeline.get("cutoffs") if isinstance(timeline.get("cutoffs"), dict) else {}
+    explicit = cutoffs.get(relation)
+    if isinstance(explicit, dict) and explicit.get("ts"):
+        return explicit
+    # Back-compat: timelines seeded from a complete snapshot before cutoffs existed already have a complete base
+    bucket = timeline.get(relation, {}) if isinstance(timeline.get(relation), dict) else {}
+    complete_first_ts: List[str] = []
+    for entry in bucket.values():
+        if not isinstance(entry, dict):
+            continue
+        events = entry.get("events") if isinstance(entry.get("events"), list) else []
+        if events and isinstance(events[0], dict) and events[0].get("type") == "first_seen" and not events[0].get("partial"):
+            first_ts = str(events[0].get("ts") or "")
+            if first_ts:
+                complete_first_ts.append(first_ts)
+    if complete_first_ts:
+        return {
+            "ts": min(complete_first_ts),
+            "source": "complete",
+            "base_count": len(complete_first_ts),
+        }
+    return None
+
+
+# Returns sorted timestamps of substantial scans (>=50% coverage) for absence-based unfollow detection on partial REST
+def _resolve_substantial_scan_timestamps(timeline: Dict[str, Any], rel: str, bucket: Dict[str, Any]) -> List[str]:
+    ts_set: set[str] = set()
+    scan_hist = timeline.get("scan_history")
+    if isinstance(scan_hist, dict) and isinstance(scan_hist.get(rel), list):
+        for item in scan_hist[rel]:
+            if isinstance(item, str) and item:
+                ts_set.add(item)
+    # Retroactively infer historical substantial scans from dense last_seen timestamps (>= 10 handles sharing a timestamp)
+    counts: Dict[str, int] = {}
+    for entry in bucket.values():
+        if isinstance(entry, dict):
+            ls = str(entry.get("last_seen") or "")
+            if ls:
+                counts[ls] = counts.get(ls, 0) + 1
+    for ls, cnt in counts.items():
+        if cnt >= 10:
+            ts_set.add(ls)
+    return sorted(ts_set)
+
+
+# Queries added and removed handles for a target with timestamps and reciprocal other-side analysis
+def query_target_follow_changes(
+    user: str,
+    relation: str = "all",
+    include_partial: bool = False,
+    limit: int = 100,
+    is_multi: bool = False,
+    read_only: bool = False,
+) -> Dict[str, Any]:
+    user = normalize_instagram_username(user)
+    if read_only:
+        timeline: Dict[str, Any] = {"version": 1, "followers": {}, "followings": {}, "cutoffs": {}}
+        for candidate in _follow_timeline_path_candidates(user, is_multi=is_multi):
+            if os.path.isfile(candidate):
+                timeline = _read_follow_timeline_file(candidate)
+                break
+    else:
+        timeline = _load_or_seed_follow_timeline(user, is_multi=is_multi)
+
+    relations = ("followers", "followings") if relation == "all" else (relation,)
+    result_relations: Dict[str, Any] = {}
+
+    for rel in relations:
+        bucket = timeline.get(rel, {}) if isinstance(timeline.get(rel), dict) else {}
+        other_rel = "followings" if rel == "followers" else "followers"
+        other_bucket = timeline.get(other_rel, {}) if isinstance(timeline.get(other_rel), dict) else {}
+
+        cutoff = _resolve_relation_cutoff(timeline, rel)
+        cutoff_ts = str(cutoff.get("ts") or "") if isinstance(cutoff, dict) else ""
+        has_cutoff = bool(cutoff_ts)
+        manual_cutoff = bool(isinstance(cutoff, dict) and cutoff.get("source") == "manual")
+
+        added_confirmed: List[Dict[str, Any]] = []
+        added_partial: List[Dict[str, Any]] = []
+        re_added_partial: List[Dict[str, Any]] = []
+        removed_confirmed: List[Dict[str, Any]] = []
+        removed_partial: List[Dict[str, Any]] = []
+        likely_unfollowed: List[Dict[str, Any]] = []
+        tracked_count = 0
+        scan_timestamps = _resolve_substantial_scan_timestamps(timeline, rel, bucket)
+        confirmed_removed_handles: set[str] = set()
+
+        for handle, entry in bucket.items():
+            if not isinstance(entry, dict):
+                continue
+            tracked_count += 1
+            events = entry.get("events") if isinstance(entry.get("events"), list) else []
+            if not events:
+                continue
+            last_ev = events[-1] if isinstance(events[-1], dict) else {}
+            ev_type = str(last_ev.get("type") or "")
+            ev_partial = bool(last_ev.get("partial", False))
+            ev_ts = str(last_ev.get("ts") or entry.get("last_event_ts") or "")
+            status = entry.get("status", "active")
+            missed_streak = int(entry.get("missed_streak", 0) or 0)
+            last_seen_ts = str(entry.get("last_seen") or "")
+            absent_scans = sum(1 for st in scan_timestamps if last_seen_ts and st > last_seen_ts)
+            masked_handle = apply_privacy_substitutions(handle)
+
+            # Respect baseline cutoff so pre-cutoff warm-up discoveries never clutter post-cutoff diffs
+            if has_cutoff and ev_ts and ev_ts <= cutoff_ts:
+                # Even if last event predates cutoff, a handle absent from 5+ scans AFTER cutoff is still a post-cutoff likely unfollow
+                if absent_scans >= 5 and last_seen_ts and (not cutoff_ts or last_seen_ts >= cutoff_ts):
+                    pass
+                else:
+                    continue
+
+            if status == "removed":
+                # Only complete snapshots confirm an unfollow; partial REST omissions stay unconfirmed
+                is_confirmed = not ev_partial
+                item = {
+                    "handle": masked_handle,
+                    "raw_handle": handle if masked_handle == handle else masked_handle,
+                    "relation": rel,
+                    "type": "removed",
+                    "ts": ev_ts,
+                    "first_seen": entry.get("first_seen"),
+                    "last_seen": entry.get("last_seen"),
+                    "partial": ev_partial,
+                    "missed_streak": max(missed_streak, absent_scans),
+                    "absent_scans": absent_scans,
+                    "likely_removed": is_confirmed or absent_scans >= 5,
+                    "refollow_count": int(entry.get("refollow_count", 0)),
+                    "other_side": _describe_other_side(other_bucket, handle),
+                }
+                if is_confirmed:
+                    removed_confirmed.append(item)
+                    confirmed_removed_handles.add(handle)
+                else:
+                    removed_partial.append(item)
+                    if absent_scans >= 5:
+                        likely_unfollowed.append(item)
+            elif ev_type in ("added", "re_added"):
+                item = {
+                    "handle": masked_handle,
+                    "raw_handle": handle if masked_handle == handle else masked_handle,
+                    "relation": rel,
+                    "type": ev_type,
+                    "ts": ev_ts,
+                    "first_seen": entry.get("first_seen"),
+                    "last_seen": entry.get("last_seen"),
+                    "partial": ev_partial,
+                    "missed_streak": absent_scans,
+                    "absent_scans": absent_scans,
+                    "likely_removed": False,
+                    "refollow_count": int(entry.get("refollow_count", 0)),
+                    "other_side": _describe_other_side(other_bucket, handle),
+                }
+                # After a manual cutoff on a high-coverage account, brand-new handles (added) count as post-cutoff additions
+                if not ev_partial or (manual_cutoff and ev_type == "added"):
+                    added_confirmed.append(item)
+                elif ev_type == "added":
+                    added_partial.append(item)
+                else:
+                    re_added_partial.append(item)
+
+            # Detect handles that vanished for 5+ consecutive substantial scans even during additive-only partial REST runs
+            if handle not in confirmed_removed_handles and status != "removed" and absent_scans >= 5 and len(scan_timestamps) >= 5:
+                likely_unfollowed.append({
+                    "handle": masked_handle,
+                    "raw_handle": handle if masked_handle == handle else masked_handle,
+                    "relation": rel,
+                    "type": "removed",
+                    "ts": last_seen_ts or ev_ts,
+                    "first_seen": entry.get("first_seen"),
+                    "last_seen": last_seen_ts or None,
+                    "partial": True,
+                    "missed_streak": absent_scans,
+                    "absent_scans": absent_scans,
+                    "likely_removed": True,
+                    "refollow_count": int(entry.get("refollow_count", 0)),
+                    "other_side": _describe_other_side(other_bucket, handle),
+                })
+
+        for lst in (added_confirmed, added_partial, re_added_partial, removed_confirmed, removed_partial):
+            lst.sort(key=lambda r: (r["ts"], r["handle"]), reverse=True)
+        likely_unfollowed.sort(key=lambda r: (r.get("last_seen") or r["ts"], r["handle"]), reverse=True)
+
+        # Latest-scan brand-new discoveries (useful before a cutoff is locked so [+N] never opens an empty modal)
+        latest_batch_added: List[Dict[str, Any]] = []
+        if added_partial:
+            latest_ts = str(added_partial[0].get("ts") or "")
+            if latest_ts:
+                latest_batch_added = [it for it in added_partial if str(it.get("ts") or "") == latest_ts][:limit]
+
+        # Most recent list fetch timestamp for this relation so UI can explain when a list hasn't been re-fetched yet
+        last_list_update_ts = ""
+        for entry in bucket.values():
+            if isinstance(entry, dict):
+                ts_cand = str(entry.get("last_seen") or entry.get("last_event_ts") or "")
+                if ts_cand > last_list_update_ts:
+                    last_list_update_ts = ts_cand
+
+        visible_added = (added_confirmed + (added_partial + re_added_partial if include_partial else []))[:limit]
+        visible_removed = (removed_confirmed + (removed_partial if include_partial else []))[:limit]
+
+        if not read_only:
+            seen_items = set()
+            for item in visible_added + visible_removed + latest_batch_added + likely_unfollowed[:limit]:
+                if id(item) in seen_items:
+                    continue
+                seen_items.add(id(item))
+                avatar_url = get_cached_avatar_url(item["raw_handle"])
+                if avatar_url:
+                    item["avatar_url"] = avatar_url
+
+        result_relations[rel] = {
+            "has_cutoff": has_cutoff,
+            "cutoff": cutoff,
+            "tracked_count": tracked_count,
+            "last_list_update_ts": last_list_update_ts or None,
+            "substantial_scans_count": len(scan_timestamps),
+            "added": len(added_confirmed) if has_cutoff else 0,
+            "removed": len(removed_confirmed) if has_cutoff else 0,
+            "partial_added": len(added_partial),
+            "partial_removed": len(removed_partial),
+            "added_items": visible_added,
+            "removed_items": visible_removed,
+            "latest_batch_added": latest_batch_added,
+            "likely_unfollowed_items": likely_unfollowed[:limit],
+        }
+
+    return {
+        "user": apply_privacy_substitutions(user),
+        "relation": relation,
+        "include_partial": include_partial,
+        "relations": result_relations,
+    }
+
+
+# Returns an mtime-cached compact follow-changes summary for lightweight /api/status polling
+def _get_cached_follow_changes_summary(user: str, is_multi: bool = False) -> Optional[Dict[str, Any]]:
+    try:
+        norm_user = normalize_instagram_username(user)
+    except ValueError:
+        return None
+    timeline_file = None
+    for candidate in _follow_timeline_path_candidates(norm_user, is_multi=is_multi):
+        if os.path.isfile(candidate):
+            timeline_file = candidate
+            break
+    if not timeline_file:
+        return None
+    try:
+        mtime = os.path.getmtime(timeline_file)
+    except OSError:
+        return None
+    cache_key = f"{timeline_file}:{is_multi}"
+    cached = _DASHBOARD_FOLLOW_CHANGES_CACHE.get(cache_key)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    full = query_target_follow_changes(norm_user, relation="all", include_partial=False, limit=5, is_multi=is_multi, read_only=True)
+    summary: Dict[str, Any] = {}
+    for rel in ("followers", "followings"):
+        rel_data = full["relations"].get(rel, {})
+        has_cutoff = bool(rel_data.get("has_cutoff", False))
+        summary[rel] = {
+            "has_cutoff": has_cutoff,
+            "cutoff": rel_data.get("cutoff"),
+            "tracked_count": int(rel_data.get("tracked_count", 0)),
+            "last_list_update_ts": rel_data.get("last_list_update_ts"),
+            "added": int(rel_data.get("added", 0)) if has_cutoff else 0,
+            "removed": int(rel_data.get("removed", 0)) if has_cutoff else 0,
+            "preview_added": rel_data.get("added_items", [])[:5] if has_cutoff else [],
+            "preview_removed": rel_data.get("removed_items", [])[:5] if has_cutoff else [],
+            "preview_latest_added": rel_data.get("latest_batch_added", [])[:5],
+            "preview_likely_removed": rel_data.get("likely_unfollowed_items", [])[:5],
+        }
+    _DASHBOARD_FOLLOW_CHANGES_CACHE[cache_key] = (mtime, summary)
+    return summary
+
+
+# Parses chronological followers, followings, and posts history offline from local logs and CSV files
+def build_target_trends(
+    user: str,
+    is_multi: bool = False,
+    live_target: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    user = normalize_instagram_username(user)
+    points_by_ts: Dict[str, Dict[str, Any]] = {}
+
+    def _upsert(ts_iso: str, label: str, followers: Optional[int] = None, followings: Optional[int] = None, posts: Optional[int] = None) -> None:
+        if not ts_iso:
+            return
+        pt = points_by_ts.setdefault(ts_iso, {"ts": ts_iso, "label": label, "followers": None, "followings": None, "posts": None})
+        if followers is not None:
+            pt["followers"] = followers
+        if followings is not None:
+            pt["followings"] = followings
+        if posts is not None:
+            pt["posts"] = posts
+
+    def _parse_log_ts(raw: str) -> Optional[Tuple[str, str]]:
+        cleaned = raw.strip()
+        for fmt in ("%a %d %b %Y, %H:%M:%S", "%d %b %Y, %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+            try:
+                dt = datetime.strptime(cleaned, fmt)
+                return dt.isoformat(timespec="seconds"), dt.strftime("%d %b %H:%M")
+            except ValueError:
+                continue
+        return None
+
+    # Candidate log paths (flat OUTPUT_DIR and multi-target folder)
+    base_dir = OUTPUT_DIR if OUTPUT_DIR else "."
+    log_candidates = [
+        os.path.join(base_dir, f"instagram_monitor_{user}.log"),
+        os.path.join(base_dir, user, f"instagram_monitor_{user}.log"),
+    ]
+    seen_logs: set[str] = set()
+    for log_path in log_candidates:
+        abs_p = os.path.abspath(log_path)
+        if abs_p in seen_logs or not os.path.isfile(abs_p):
+            continue
+        seen_logs.add(abs_p)
+        try:
+            with open(abs_p, "r", encoding="utf-8", errors="replace") as fh:
+                cur_ts_iso = ""
+                cur_label = ""
+                cur_f: Optional[int] = None
+                cur_g: Optional[int] = None
+                cur_p: Optional[int] = None
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    m_ts = re.match(r"^Timestamp:\s+(.+?)(?:\s+\(|$)", s)
+                    if m_ts:
+                        parsed = _parse_log_ts(m_ts.group(1))
+                        if parsed:
+                            if cur_ts_iso and any(v is not None for v in (cur_f, cur_g, cur_p)):
+                                _upsert(cur_ts_iso, cur_label, cur_f, cur_g, cur_p)
+                            cur_ts_iso, cur_label = parsed
+                        continue
+                    m_f = re.match(r"^Followers:\s+(\d+)", s)
+                    if m_f:
+                        cur_f = int(m_f.group(1))
+                        continue
+                    m_g = re.match(r"^Followings:\s+(\d+)", s)
+                    if m_g:
+                        cur_g = int(m_g.group(1))
+                        continue
+                    m_p = re.match(r"^Posts:\s+(\d+)", s)
+                    if m_p:
+                        cur_p = int(m_p.group(1))
+                        continue
+                    m_fc = re.search(r"Followers number changed for user \S+ from (\d+) to (\d+)", s)
+                    if m_fc:
+                        cur_f = int(m_fc.group(2))
+                        if cur_ts_iso:
+                            _upsert(cur_ts_iso, cur_label, followers=cur_f)
+                        continue
+                    m_gc = re.search(r"Followings number changed by user \S+ from (\d+) to (\d+)", s)
+                    if m_gc:
+                        cur_g = int(m_gc.group(2))
+                        if cur_ts_iso:
+                            _upsert(cur_ts_iso, cur_label, followings=cur_g)
+                        continue
+                    m_pc = re.search(r"Posts number changed for user \S+ from (\d+) to (\d+)", s)
+                    if m_pc:
+                        cur_p = int(m_pc.group(2))
+                        if cur_ts_iso:
+                            _upsert(cur_ts_iso, cur_label, posts=cur_p)
+                        continue
+                if cur_ts_iso and any(v is not None for v in (cur_f, cur_g, cur_p)):
+                    _upsert(cur_ts_iso, cur_label, cur_f, cur_g, cur_p)
+        except OSError:
+            pass
+
+    # Append live/hydrated dashboard state as latest point if available
+    if isinstance(live_target, dict):
+        lf = live_target.get("followers")
+        lg = live_target.get("following")
+        lp = live_target.get("posts")
+        if any(isinstance(v, int) for v in (lf, lg, lp)):
+            ts_num = live_target.get("last_checked_ts")
+            if isinstance(ts_num, (int, float)) and ts_num > 0:
+                dt = datetime.fromtimestamp(ts_num)
+            else:
+                dt = datetime.now()
+            _upsert(
+                dt.isoformat(timespec="seconds"),
+                dt.strftime("%d %b %H:%M"),
+                lf if isinstance(lf, int) else None,
+                lg if isinstance(lg, int) else None,
+                lp if isinstance(lp, int) else None,
+            )
+
+    # Forward-fill gaps across sorted chronological points and compress consecutive identical tuples
+    raw_sorted = [points_by_ts[k] for k in sorted(points_by_ts.keys())]
+    filled: List[Dict[str, Any]] = []
+    last_f: Optional[int] = None
+    last_g: Optional[int] = None
+    last_p: Optional[int] = None
+    for idx, pt in enumerate(raw_sorted):
+        if pt["followers"] is not None:
+            last_f = pt["followers"]
+        if pt["followings"] is not None:
+            last_g = pt["followings"]
+        if pt["posts"] is not None:
+            last_p = pt["posts"]
+        cur = {"ts": pt["ts"], "label": pt["label"], "followers": last_f, "followings": last_g, "posts": last_p}
+        is_last = idx == len(raw_sorted) - 1
+        if not filled or is_last or (
+            filled[-1]["followers"], filled[-1]["followings"], filled[-1]["posts"]
+        ) != (cur["followers"], cur["followings"], cur["posts"]):
+            filled.append(cur)
+
+    def _series_summary(key: str) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        vals = [p[key] for p in filled if isinstance(p.get(key), int)]
+        if not vals:
+            return None, None, None
+        return vals[0], vals[-1], vals[-1] - vals[0]
+
+    f_start, f_end, f_net = _series_summary("followers")
+    g_start, g_end, g_net = _series_summary("followings")
+    p_start, p_end, p_net = _series_summary("posts")
+
+    return {
+        "user": apply_privacy_substitutions(user),
+        "points": filled[-120:],
+        "summary": {
+            "followers_start": f_start,
+            "followers_end": f_end,
+            "followers_net": f_net,
+            "followings_start": g_start,
+            "followings_end": g_end,
+            "followings_net": g_net,
+            "posts_start": p_start,
+            "posts_end": p_end,
+            "posts_net": p_net,
+            "point_count": len(filled),
+        },
+    }
+
+
+# Returns the local file path storing persistent watched profiles and recorded hits
+def _watchlist_path() -> str:
+    return os.path.join(OUTPUT_DIR, WATCHLIST_FILENAME) if OUTPUT_DIR else WATCHLIST_FILENAME
+
+
+# Reads the persistent watchlist file or returns an empty structure when absent
+def _load_watchlist_data() -> Dict[str, Any]:
+    empty: Dict[str, Any] = {"version": 1, "watched": {}, "hits": []}
+    path = _watchlist_path()
+    if not os.path.isfile(path):
+        return empty
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    watched = data.get("watched") if isinstance(data.get("watched"), dict) else {}
+    hits = data.get("hits") if isinstance(data.get("hits"), list) else []
+    return {"version": 1, "watched": watched, "hits": hits}
+
+
+# Returns the total number of persisted watchlist hits for lightweight status polling
+def get_watchlist_hits_count() -> int:
+    with WATCHLIST_LOCK:
+        data = _load_watchlist_data()
+        return len(data.get("hits", []))
+
+
+# Adds or updates a profile on the persistent watchlist
+def add_watchlist_entry(username: str, note: str = "", targets: Optional[List[str]] = None) -> Dict[str, Any]:
+    user = normalize_instagram_username(username)
+    scoped = sorted({normalize_instagram_username(t) for t in (targets or []) if t})
+    with WATCHLIST_LOCK:
+        data = _load_watchlist_data()
+        existing = data["watched"].get(user) if isinstance(data["watched"].get(user), dict) else {}
+        data["watched"][user] = {
+            "added_at": existing.get("added_at") or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "note": note,
+            "targets": scoped,
+        }
+        _atomic_write_json_private(_watchlist_path(), data)
+        return dict(data["watched"][user])
+
+
+# Removes a profile from the persistent watchlist, returning whether it existed
+def remove_watchlist_entry(username: str) -> bool:
+    user = normalize_instagram_username(username)
+    with WATCHLIST_LOCK:
+        data = _load_watchlist_data()
+        if user not in data["watched"]:
+            return False
+        del data["watched"][user]
+        _atomic_write_json_private(_watchlist_path(), data)
+        return True
+
+
+# Clears recorded watchlist hits while keeping all watched profiles intact
+def clear_watchlist_hits() -> None:
+    with WATCHLIST_LOCK:
+        data = _load_watchlist_data()
+        data["hits"] = []
+        _atomic_write_json_private(_watchlist_path(), data)
+
+
+# Extracts normalized @mentions from free-form caption or bio text
+def extract_mentioned_usernames(text: Any) -> List[str]:
+    if not isinstance(text, str) or "@" not in text:
+        return []
+    found: List[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"(?<![A-Za-z0-9._])@([A-Za-z0-9._]{1,30})", text):
+        candidate = match.group(1).rstrip(".")
+        try:
+            norm = normalize_instagram_username(candidate)
+        except ValueError:
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            found.append(norm)
+    return found
+
+
+# Records one watchlist hit, logs it to the dashboard and dispatches configured alert channels
+def _record_watchlist_hit(target: str, watched_user: str, event_kind: str, summary: str, url: str = "") -> Dict[str, Any]:
+    target = normalize_instagram_username(target)
+    watched_user = normalize_instagram_username(watched_user)
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    hit = {
+        "ts": ts,
+        "target": target,
+        "watched": watched_user,
+        "event": event_kind,
+        "summary": summary,
+        "url": url or f"https://www.instagram.com/{watched_user}/",
+    }
+    with WATCHLIST_LOCK:
+        data = _load_watchlist_data()
+        hits = data.get("hits", [])
+        hits.append(hit)
+        data["hits"] = hits[-WATCHLIST_MAX_HITS:]
+        _atomic_write_json_private(_watchlist_path(), data)
+
+    log_activity(f"[WATCHLIST] {summary}", user=target, level="update", details={"url": hit["url"]})
+    subject = f"[WATCHLIST] {summary}"
+    body = f"{summary}\n\nTarget: https://www.instagram.com/{target}/\nWatched profile: https://www.instagram.com/{watched_user}/\nLink: {hit['url']}\nTimestamp: {ts}"
+    try:
+        send_notification_channels(
+            "status",
+            subject,
+            body,
+            email_enabled=bool(STATUS_NOTIFICATION or FOLLOWERS_NOTIFICATION),
+            webhook_enabled=bool(WEBHOOK_ENABLED and (WEBHOOK_STATUS_NOTIFICATION or WEBHOOK_FOLLOWERS_NOTIFICATION)),
+            webhook_title=subject,
+            webhook_description=body,
+            webhook_color=0xF43F5E,
+        )
+    except Exception as e:
+        debug_print("Watchlist notify", target=target, error=sanitize_dashboard_error_text(e))
+    return hit
+
+
+# Returns whether a watched entry applies to the specified monitored target
+def _watchlist_matches_target(entry: Dict[str, Any], target: str) -> bool:
+    scoped = entry.get("targets")
+    if not isinstance(scoped, list) or not scoped:
+        return True
+    return target in scoped
+
+
+# Checks added and removed followers/followings against the persistent watchlist
+def check_watchlist_follow_changes(target: str, change_type: str, added: Sequence[str], removed: Sequence[str]) -> List[Dict[str, Any]]:
+    target = normalize_instagram_username(target)
+    with WATCHLIST_LOCK:
+        watched = dict(_load_watchlist_data().get("watched", {}))
+    if not watched:
+        return []
+
+    recorded: List[Dict[str, Any]] = []
+    for handle in added:
+        try:
+            norm = normalize_instagram_username(handle)
+        except ValueError:
+            continue
+        entry = watched.get(norm)
+        if not isinstance(entry, dict) or not _watchlist_matches_target(entry, target):
+            continue
+        if change_type == "followings":
+            ev = "started_following"
+            summary = f"@{target} started following watched profile @{norm}"
+        else:
+            ev = "new_follower"
+            summary = f"Watched profile @{norm} started following @{target}"
+        recorded.append(_record_watchlist_hit(target, norm, ev, summary))
+
+    for handle in removed:
+        try:
+            norm = normalize_instagram_username(handle)
+        except ValueError:
+            continue
+        entry = watched.get(norm)
+        if not isinstance(entry, dict) or not _watchlist_matches_target(entry, target):
+            continue
+        if change_type == "followings":
+            ev = "stopped_following"
+            summary = f"@{target} unfollowed watched profile @{norm}"
+        else:
+            ev = "lost_follower"
+            summary = f"Watched profile @{norm} unfollowed @{target}"
+        recorded.append(_record_watchlist_hit(target, norm, ev, summary))
+    return recorded
+
+
+# Checks free-form text (such as a bio update) for @mentions of watched profiles
+def check_watchlist_text_interactions(target: str, event_kind: str, text: Any, url: str = "") -> List[Dict[str, Any]]:
+    target = normalize_instagram_username(target)
+    mentions = extract_mentioned_usernames(text)
+    if not mentions:
+        return []
+    with WATCHLIST_LOCK:
+        watched = dict(_load_watchlist_data().get("watched", {}))
+    if not watched:
+        return []
+
+    recorded: List[Dict[str, Any]] = []
+    for norm in mentions:
+        entry = watched.get(norm)
+        if not isinstance(entry, dict) or not _watchlist_matches_target(entry, target):
+            continue
+        summary = f"@{target} mentioned watched profile @{norm} in {event_kind.replace('_', ' ')}"
+        recorded.append(_record_watchlist_hit(target, norm, event_kind, summary, url=url))
+    return recorded
+
+
+# Checks a new post, reel or collab post for tagged or caption-mentioned watched profiles
+def check_watchlist_post_interactions(target: str, tagged_users: Any, caption: Any, post_url: str, source: str = "post") -> List[Dict[str, Any]]:
+    target = normalize_instagram_username(target)
+    with WATCHLIST_LOCK:
+        watched = dict(_load_watchlist_data().get("watched", {}))
+    if not watched:
+        return []
+
+    tagged_norm: set[str] = set()
+    if isinstance(tagged_users, (list, tuple, set)):
+        for raw in tagged_users:
+            try:
+                tagged_norm.add(normalize_instagram_username(str(raw)))
+            except ValueError:
+                continue
+    mentioned_norm = set(extract_mentioned_usernames(caption))
+
+    recorded: List[Dict[str, Any]] = []
+    for norm in sorted(tagged_norm | mentioned_norm):
+        entry = watched.get(norm)
+        if not isinstance(entry, dict) or not _watchlist_matches_target(entry, target):
+            continue
+        if norm in tagged_norm:
+            ev = f"{source}_tag"
+            summary = f"@{target} tagged watched profile @{norm} in a {source}"
+        else:
+            ev = f"{source}_mention"
+            summary = f"@{target} mentioned watched profile @{norm} in a {source} caption"
+        recorded.append(_record_watchlist_hit(target, norm, ev, summary, url=post_url))
+    return recorded
+
+
+# Builds the sanitized Watchlist dashboard payload with live cross-target presence and hits
+def get_watchlist_dashboard_payload(configured_targets: Sequence[str]) -> Dict[str, Any]:
+    with WATCHLIST_LOCK:
+        data = _load_watchlist_data()
+    watched_map = data.get("watched", {})
+    raw_hits = list(data.get("hits", []))
+    is_multi = len(configured_targets) > 1
+
+    # Load saved follower/following sets and timelines once per target for instant cross-checking
+    target_sets: Dict[str, Tuple[set[str], set[str], Dict[str, Any]]] = {}
+    for target in configured_targets:
+        try:
+            t_norm = normalize_instagram_username(target)
+        except ValueError:
+            continue
+        _, followers_set, followings_set = _load_coherent_follow_pair(t_norm, is_multi=is_multi)
+        timeline = _load_or_seed_follow_timeline(t_norm, is_multi=is_multi)
+        target_sets[t_norm] = (followers_set, followings_set, timeline)
+
+    watched_list: List[Dict[str, Any]] = []
+    for handle in sorted(watched_map.keys()):
+        entry = watched_map[handle]
+        if not isinstance(entry, dict):
+            continue
+        matches: List[Dict[str, Any]] = []
+        for t_norm, (f_set, g_set, tl) in target_sets.items():
+            if not _watchlist_matches_target(entry, t_norm):
+                continue
+            is_follower = handle in f_set
+            is_following = handle in g_set
+            f_tl = tl.get("followers", {}).get(handle)
+            g_tl = tl.get("followings", {}).get(handle)
+            if is_follower or is_following or f_tl or g_tl:
+                matches.append({
+                    "target": apply_privacy_substitutions(t_norm),
+                    "follows_target": is_follower,
+                    "followed_by_target": is_following,
+                    "follower_first_seen": f_tl.get("first_seen") if isinstance(f_tl, dict) else None,
+                    "following_first_seen": g_tl.get("first_seen") if isinstance(g_tl, dict) else None,
+                    "follower_status": f_tl.get("status") if isinstance(f_tl, dict) else None,
+                    "following_status": g_tl.get("status") if isinstance(g_tl, dict) else None,
+                })
+        watched_list.append({
+            "username": handle,
+            "display_name": apply_privacy_substitutions(handle),
+            "avatar_url": get_cached_avatar_url(handle),
+            "added_at": entry.get("added_at"),
+            "note": apply_privacy_substitutions(str(entry.get("note") or "")),
+            "targets": [apply_privacy_substitutions(t) for t in (entry.get("targets") or [])],
+            "matches": matches,
+        })
+
+    sanitized_hits = []
+    for h in reversed(raw_hits):
+        if not isinstance(h, dict):
+            continue
+        sanitized_hits.append({
+            "ts": h.get("ts"),
+            "target": apply_privacy_substitutions(str(h.get("target") or "")),
+            "watched": apply_privacy_substitutions(str(h.get("watched") or "")),
+            "event": str(h.get("event") or ""),
+            "summary": apply_privacy_substitutions(str(h.get("summary") or "")),
+            "url": apply_privacy_substitutions(str(h.get("url") or "")),
+        })
+
+    return {
+        "watched": watched_list,
+        "hits": sanitized_hits,
+        "watched_count": len(watched_list),
+        "hits_count": len(sanitized_hits),
+    }
+
+
+# Returns the local directory used to store one-time cached follower/following avatars
+def _follower_avatars_dir() -> str:
+    return os.path.join(OUTPUT_DIR, "avatars") if OUTPUT_DIR else "avatars"
+
+
+# Resolves an existing local avatar file for a username without leaking paths or creating files
+def get_cached_avatar_path(username: str) -> Optional[str]:
+    try:
+        user = normalize_instagram_username(username)
+    except ValueError:
+        return None
+    candidates = [os.path.join(_follower_avatars_dir(), f"instagram_{user}_avatar.jpg")]
+    # Also reuse the saved profile picture when this username is a monitored target
+    if OUTPUT_DIR:
+        candidates.append(os.path.join(OUTPUT_DIR, user, "images", f"instagram_{user}_profile_pic.jpg"))
+        candidates.append(os.path.join(OUTPUT_DIR, "images", f"instagram_{user}_profile_pic.jpg"))
+    else:
+        candidates.append(f"instagram_{user}_profile_pic.jpg")
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+# Returns a registered opaque /media/<token> URL for a locally cached avatar, or None when absent
+def get_cached_avatar_url(username: str) -> Optional[str]:
+    path = get_cached_avatar_path(username)
+    return register_dashboard_media_file(path) if path else None
+
+
+# Drains queued one-time follower avatar downloads gently in the background
+def _avatar_cache_worker() -> None:
+    global AVATAR_CACHE_WORKER_RUNNING
+    while True:
+        with AVATAR_CACHE_LOCK:
+            if not AVATAR_CACHE_QUEUE:
+                AVATAR_CACHE_WORKER_RUNNING = False
+                return
+            user, pic_url = AVATAR_CACHE_QUEUE.pop(0)
+        try:
+            dest_dir = _follower_avatars_dir()
+            dest_path = os.path.join(dest_dir, f"instagram_{user}_avatar.jpg")
+            if not os.path.isfile(dest_path):
+                os.makedirs(dest_dir, exist_ok=True)
+                save_pic_video(pic_url, dest_path)
+        except Exception as e:
+            debug_print("Avatar cache download", user=user, error=sanitize_dashboard_error_text(e))
+        finally:
+            with AVATAR_CACHE_LOCK:
+                AVATAR_CACHE_PENDING.discard(user)
+        if AVATAR_CACHE_DOWNLOAD_DELAY > 0:
+            time.sleep(AVATAR_CACHE_DOWNLOAD_DELAY)
+
+
+# Enqueues a one-time background download for the first profile picture seen on a REST follow node
+def enqueue_follower_avatar_cache(node: Any) -> bool:
+    global AVATAR_CACHE_WORKER_RUNNING
+    if not isinstance(node, dict):
+        return False
+    raw_user = node.get("username")
+    raw_url = node.get("profile_pic_url")
+    if not isinstance(raw_user, str) or not isinstance(raw_url, str) or not raw_url.strip():
+        return False
+    try:
+        user = normalize_instagram_username(raw_user)
+    except ValueError:
+        return False
+    pic_url = raw_url.strip()
+    try:
+        scheme = urlsplit(pic_url).scheme.casefold()
+    except ValueError:
+        return False
+    if scheme not in ("http", "https"):
+        return False
+    # Never re-download an avatar already cached on disk
+    dest_path = os.path.join(_follower_avatars_dir(), f"instagram_{user}_avatar.jpg")
+    if os.path.isfile(dest_path):
+        return False
+
+    start_worker = False
+    with AVATAR_CACHE_LOCK:
+        if user in AVATAR_CACHE_PENDING or len(AVATAR_CACHE_QUEUE) >= AVATAR_CACHE_MAX_QUEUE:
+            return False
+        AVATAR_CACHE_PENDING.add(user)
+        AVATAR_CACHE_QUEUE.append((user, pic_url))
+        if not AVATAR_CACHE_WORKER_RUNNING:
+            AVATAR_CACHE_WORKER_RUNNING = True
+            start_worker = True
+
+    if start_worker:
+        worker = threading.Thread(target=_avatar_cache_worker, name="avatar-cache-worker", daemon=True)
+        worker.start()
+    return True
+
+
 # Prints the follow analysis of each target from saved lists. Returns exit code 0 when at least one had usable lists
 def run_follow_analysis(targets: Sequence[str]) -> int:
     # Standalone actions run before stdout is wrapped, so identity masking is applied here
@@ -20334,7 +23284,7 @@ def apply_session_identity_cli_overrides(args: argparse.Namespace) -> None:
 # Parses configuration and command-line options then starts the selected operation
 def run_main():
     global CLI_CONFIG_PATH, CONFIG_DISCOVERY_DISABLED, CONFIG_DISCOVERED_IN_CWD, DOTENV_FILE, LOCAL_TIMEZONE, LIVENESS_REMINDER_SECONDS, SESSION_USERNAME, SESSION_PASSWORD, CSV_FILE, DISABLE_LOGGING, INSTA_LOGFILE, OUTPUT_DIR, STATUS_NOTIFICATION, FOLLOWERS_NOTIFICATION, ERROR_NOTIFICATION, INSTA_CHECK_INTERVAL, DETECT_CHANGED_PROFILE_PIC, RANDOM_SLEEP_DIFF_LOW, RANDOM_SLEEP_DIFF_HIGH, imgcat_exe, SKIP_SESSION, SKIP_FOLLOWERS, SKIP_FOLLOWINGS, SKIP_FOLLOW_CHANGES, SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS, SMTP_PASSWORD, stdout_bck, PROFILE_PIC_FILE_EMPTY, USER_AGENT, USER_AGENT_MOBILE, HTTP_BACKEND, CURL_CFFI_IMPERSONATE, FOLLOW_LIST_SOURCE, IDENTITY_BUDGET_PER_DAY, CIRCUIT_BREAKER, BE_HUMAN, ENABLE_JITTER, START_TIME_SCRIPT
-    global DEBUG_MODE, VERBOSE_MODE, HOURS_VERBOSE, DASHBOARD_MODE, DASHBOARD_ENABLED, WEB_DASHBOARD_ENABLED, FOLLOWERS_CHURN_DETECTION, WEBHOOK_ENABLED, WEBHOOK_URL, WEBHOOK_PROVIDER, WEBHOOK_STATUS_NOTIFICATION, WEBHOOK_FOLLOWERS_NOTIFICATION, WEBHOOK_ERROR_NOTIFICATION, DASHBOARD_CONSOLE, DASHBOARD_DATA, FOLLOWERS_CHURN_AUTODISABLED, FOLLOWERS_CHURN_AUTODISABLED_REASON
+    global DEBUG_MODE, VERBOSE_MODE, HOURS_VERBOSE, DASHBOARD_MODE, DASHBOARD_ENABLED, WEB_DASHBOARD_ENABLED, WEB_DASHBOARD_OFFLINE_ONLY, FOLLOWERS_CHURN_DETECTION, WEBHOOK_ENABLED, WEBHOOK_URL, WEBHOOK_PROVIDER, WEBHOOK_STATUS_NOTIFICATION, WEBHOOK_FOLLOWERS_NOTIFICATION, WEBHOOK_ERROR_NOTIFICATION, DASHBOARD_CONSOLE, DASHBOARD_DATA, FOLLOWERS_CHURN_AUTODISABLED, FOLLOWERS_CHURN_AUTODISABLED_REASON
     global WEB_DASHBOARD_HOST, WEB_DASHBOARD_PORT, WEB_DASHBOARD_TEMPLATE_DIR, mode_of_the_tool, DOWNLOAD_THUMBNAILS, THUMBNAILS_FORCED_BY_WEB, COLORED_OUTPUT, COLOR_THEME, TIME_FORMAT_12H, TRUNCATE_CHARS
     global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_MEDIA, ADVANCED_FOLLOWER_FETCH, ADVANCED_FOLLOWEE_FETCH
     global SECRET_SOURCES, EXPORTED_SECRET_KEYS
@@ -20853,6 +23803,13 @@ def run_main():
         action="store_true",
         default=None,
         help="Enable web-based dashboard on localhost (default: disabled)"
+    )
+    web_opts.add_argument(
+        "--web-dashboard-offline",
+        dest="web_dashboard_offline",
+        action="store_true",
+        default=None,
+        help="Open web dashboard in 100%% offline read-only mode (inspect saved data without sending any Instagram requests)"
     )
     web_opts.add_argument(
         "--no-web-dashboard",
@@ -21439,11 +24396,17 @@ def run_main():
         retain_retired_settings_in_dashboard(doctor_config_retired, cfg_path)
 
     # Web Dashboard handling
+    if args.web_dashboard_offline is True:
+        WEB_DASHBOARD_ENABLED = True
+        WEB_DASHBOARD_OFFLINE_ONLY = True
+        DASHBOARD_ENABLED = False
+
     if args.web_dashboard is True:
         WEB_DASHBOARD_ENABLED = True
 
     if args.no_web_dashboard is True:
         WEB_DASHBOARD_ENABLED = False
+        WEB_DASHBOARD_OFFLINE_ONLY = False
 
     if args.web_dashboard_port:
         WEB_DASHBOARD_PORT = args.web_dashboard_port
@@ -21916,8 +24879,28 @@ def run_main():
                     WEB_DASHBOARD_DATA['targets'][u] = data.copy()
 
         sync_target_usernames_from_dashboard()
+        hydrate_web_dashboard_from_disk()
+
+        if WEB_DASHBOARD_OFFLINE_ONLY:
+            for u in targets:
+                update_ui_data(targets={u: {'status': 'Offline (Read-Only)'}})
+            update_ui_data(is_monitoring=False)
 
         start_web_dashboard_server()
+
+        if WEB_DASHBOARD_OFFLINE_ONLY:
+            print("\n" + "═" * 80)
+            print("     INSTAGRAM MONITOR - OFFLINE VIEWER (READ-ONLY)")
+            print("═" * 80)
+            print("\n* Mode:   100% Offline (0 requests to Instagram, Start/Recheck disabled)")
+            print(f"* Web UI: {_web_dashboard_browser_url()}")
+            print("\n" + "─" * 80)
+            print("Press Ctrl+C to exit\n")
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                sys.exit(0)
 
     # Input handler for mode toggle and debug commands, used by both dashboards
     start_dashboard_input_handler()

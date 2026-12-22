@@ -90,9 +90,18 @@ In a container the server must bind to `0.0.0.0` so Docker can forward traffic. 
 
 **Key Features:**
 
-- **Full Control Panel**: Add or remove monitoring targets directly from the browser.
-- **Visual Analytics**: Real-time display of tracked targets with number of followers, followings, posts, visibility and story status.
-- **Live Activity Log**: A scrolling view of the last few events.
+- **Full Control Panel**: Add, filter or remove monitoring targets directly from the browser.
+- **Visual Analytics & Account Health**: Real-time display of tracked targets with number of followers, followings, posts, visibility and story status, plus an account-safety bar summarizing daily identity usage, failure counts and circuit-breaker status.
+- **Searchable Follow Analysis & CSV Export**: Browse Mutual, Not Following Back and Fan lists offline with live search, pagination beyond the initial page and one-click formula-safe CSV export.
+- **Follow Timeline**: Track when each follower or following handle was first seen, newly added, removed or re-followed with exact timestamps, unified cross-target filtering, per-handle lifecycle history and a toggle to hide unconfirmed removals from partial REST snapshots.
+- **Follow Changes Inspector & Baseline Cutoff**: Hover or click `[+N]` / `[-M]` delta pills on the Dashboard to inspect changed handles with reciprocal other-side status, lock or reset a baseline cutoff marker without deleting history, and view live percentage progress bars while downloading follow lists.
+- **Historical Trends**: Click the `📈` button on any target to view zero-dependency SVG charts of Followers and Following evolution parsed offline from local logs.
+- **Offline Read-Only Viewer (`--web-dashboard-offline`) & Safety Presets**: Launch the Web Dashboard in 100% offline read-only mode (locking all Instagram network actions) to inspect saved data safely, and apply one-click Account Safety Presets (**Ultra Safe**, **Balanced**, **Frequent**) in Settings.
+- **Watchlist & VIP Alerts**: Watch specific Instagram usernames (across all targets or scoped to one target), inspect live current-relationship badges immediately and receive instant alerts when a monitored target follows, unfollows, is followed by, tags or mentions a watched account.
+- **One-Time Follower Avatar Cache**: Optionally enable `CACHE_FOLLOWER_AVATARS` (or the **Cache Follower Avatars** toggle in Settings) to cache the first profile picture seen for each discovered account locally without extra Instagram API calls, served through `/media/<token>` across Follow Analysis, Timeline and Watchlist.
+- **Local Media Gallery**: Inspect downloaded profile pictures, posts, reels and stories in a filterable grid with an image lightbox and local video playback through opaque `/media/<token>` URLs.
+- **Live Activity Log & Saved Disk History**: Switch between live session activity and persisted CSV/log history with target, event-type and keyword filters that survive restarts.
+- **Dark & Light Themes**: Toggle between dark and light themes directly from the sidebar (persisted locally in the browser).
 - **Manual Trigger**: A "Recheck" button to force an immediate update for specific or all users.
 - **Remote Management**: Start or stop monitoring for specific or all targets with a single click.
 - **Synchronization**: Saved settings and session changes take effect before the next check.
