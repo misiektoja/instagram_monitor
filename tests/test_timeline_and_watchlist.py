@@ -539,6 +539,45 @@ class TestDashboardHydrationAndFollowChanges:
         im_module.reject_shrinking_username_baseline(res, 4, ["a", "b", "a", "c", "b"], "followings", user="alice")
         assert res.complete is True
 
+    # Selective recheck records a one-shot scope for any running target and rejects invalid scopes
+    def test_selective_recheck_scope_validation_and_dispatch(self, im_module, monkeypatch, tmp_path):
+        import threading
+        client = _client(im_module, monkeypatch, tmp_path, targets=["alice"])
+        evt = threading.Event()
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_RECHECK_EVENTS", {"alice": evt})
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_RECHECK_SCOPES", {})
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_OFFLINE_ONLY", False)
+
+        bad = client.post("/api/trigger-check", json={"target": "alice", "scope": "invalid"})
+        assert bad.status_code == 400
+
+        ok = client.post("/api/trigger-check", json={"target": "alice", "scope": "followings_only"})
+        assert ok.status_code == 200
+        payload = ok.get_json()
+        assert payload["success"] is True
+        assert payload["scope"] == "followings_only"
+        assert "Following only" in payload["message"]
+        assert evt.is_set() is True
+        assert im_module.WEB_DASHBOARD_RECHECK_SCOPES["alice"] == "followings_only"
+
+        # Resetting back to 'all' clears any pending selective override
+        evt.clear()
+        ok_all = client.post("/api/trigger-check", json={"target": "alice", "scope": "all"})
+        assert ok_all.status_code == 200
+        assert "alice" not in im_module.WEB_DASHBOARD_RECHECK_SCOPES
+        assert evt.is_set() is True
+
+        # Triggering Selective Check on a stopped/standby target starts it on-demand with that scope
+        started = []
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_RECHECK_EVENTS", {})
+        monkeypatch.setattr(im_module, "start_monitoring_for_target", lambda u: (started.append(u) or True))
+        ok_standby = client.post("/api/trigger-check", json={"target": "alice", "scope": "followings_only"})
+        assert ok_standby.status_code == 200
+        assert ok_standby.get_json()["success"] is True
+        assert started == ["alice"]
+        assert im_module.WEB_DASHBOARD_RECHECK_SCOPES["alice"] == "followings_only"
+        assert im_module.WEB_DASHBOARD_AUTO_START is False
+
     # Unified timeline endpoint merges events across all targets, tags the source target, and reports cross-target overlap
     def test_unified_follow_timeline_includes_source_target_and_cross_target_overlap(self, im_module, monkeypatch, tmp_path):
         client = _client(im_module, monkeypatch, tmp_path, targets=["alice", "bob"])

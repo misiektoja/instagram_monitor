@@ -1368,6 +1368,9 @@
             <div id="offline-viewer-banner" style="display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; margin-bottom: 14px; border-radius: 10px; border: 1px solid rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.12); color: var(--text-primary); font-size: 13px;">
                 <div><strong>🔒 Offline Viewer Mode (Read-Only)</strong> &middot; Zero requests sent to Instagram. Start and Recheck controls are locked for account safety.</div>
             </div>
+            <div id="standby-paused-banner" style="display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; margin-bottom: 14px; border-radius: 10px; border: 1px solid rgba(59, 130, 246, 0.45); background: rgba(59, 130, 246, 0.12); color: var(--text-primary); font-size: 13px;">
+                <div><strong>⏸️ Standby Mode (Paused)</strong> &middot; Zero Instagram requests are sent at startup. Press <strong>▶️ Start All</strong>, <strong>▶️</strong> on a target, or <strong>🎯 Selective Check</strong> when ready.</div>
+            </div>
 
             <div class="quick-actions">
                 <button class="btn btn-primary" onclick="showModal('add-target')">
@@ -1378,6 +1381,9 @@
                 </button>
                 <button class="btn btn-info" id="recheck-all-btn" onclick="triggerCheck()">
                     <span>🔄</span> Recheck All
+                </button>
+                <button class="btn btn-secondary" id="selective-check-btn" onclick="openSelectiveCheckModal()">
+                    <span>🎯</span> Selective Check
                 </button>
                 <button class="btn btn-danger" id="stop-all-btn" onclick="stopAllMonitoring()">
                     <span>⏹️</span> Stop All
@@ -2512,6 +2518,38 @@
         </div>
     </div>
 
+    <!-- Selective Check Modal (choose any @target and one-shot check scope) -->
+    <div class="modal-overlay" id="modal-selective-check">
+        <div class="modal" style="max-width: 480px;">
+            <div class="modal-header">
+                <h2 class="modal-title">🎯 Selective Check</h2>
+                <button class="modal-close" onclick="hideModal('selective-check')" aria-label="Close selective check">&times;</button>
+            </div>
+            <div class="modal-body">
+                <p style="font-size: 12px; color: var(--text-secondary); margin: 0 0 14px;">
+                    Force a single targeted check on any running target while skipping all other sections to save requests.
+                </p>
+                <div class="form-group" style="margin-bottom: 12px;">
+                    <label class="form-label" for="selective-check-target">Target</label>
+                    <select id="selective-check-target" class="form-input"></select>
+                </div>
+                <div class="form-group" style="margin-bottom: 16px;">
+                    <label class="form-label" for="selective-check-scope">What to check</label>
+                    <select id="selective-check-scope" class="form-input">
+                        <option value="followings_only">➡️ Following only (added / unfollowed)</option>
+                        <option value="followers_only">👥 Followers only (new / lost followers)</option>
+                        <option value="posts_only">🖼️ Posts &amp; Stories only (skip follow lists)</option>
+                        <option value="all">🌐 Full check (default)</option>
+                    </select>
+                </div>
+                <div style="display: flex; justify-content: flex-end; gap: 10px;">
+                    <button type="button" class="btn btn-secondary" onclick="hideModal('selective-check')">Cancel</button>
+                    <button type="button" class="btn btn-primary" id="run-selective-check-btn" onclick="submitSelectiveCheck()">▶️ Run Selective Check</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Historical Trends Modal (Zero-Dependency SVG Charts) -->
     <div class="modal-overlay" id="modal-trends">
         <div class="modal" style="max-width: 820px;">
@@ -2784,7 +2822,15 @@
                 updateDashboard(data);
             } catch (err) {
                 console.error('Failed to fetch status:', err);
-                showToast('Failed to fetch status', 'error');
+                const statusDot = document.getElementById('global-status-dot');
+                const statusText = document.getElementById('global-status-text');
+                if (statusDot) {
+                    statusDot.className = 'status-dot inactive';
+                }
+                if (statusText) {
+                    statusText.textContent = 'Disconnected (server stopped)';
+                }
+                showToast('Failed to fetch status — server is disconnected', 'error');
             }
         }
 
@@ -2933,7 +2979,7 @@
             const isOfflineOnly = Boolean(data.offline_only);
             const offlineBanner = document.getElementById('offline-viewer-banner');
             if (offlineBanner) offlineBanner.style.display = isOfflineOnly ? 'flex' : 'none';
-            ['start-all-btn', 'recheck-all-btn'].forEach(id => {
+            ['start-all-btn', 'recheck-all-btn', 'selective-check-btn'].forEach(id => {
                 const btn = document.getElementById(id);
                 if (btn) {
                     btn.disabled = isOfflineOnly;
@@ -2948,6 +2994,10 @@
             const monitoringCount = isOfflineOnly ? 0 : Object.values(data.targets || {}).filter(t =>
                 t.status && t.status.toLowerCase() !== 'idle' && t.status.toLowerCase() !== 'stopped' && !t.status.toLowerCase().startsWith('offline')
             ).length;
+            const standbyBanner = document.getElementById('standby-paused-banner');
+            if (standbyBanner) {
+                standbyBanner.style.display = (!isOfflineOnly && targetCount > 0 && monitoringCount === 0) ? 'flex' : 'none';
+            }
 
             document.getElementById('active-targets').textContent = targetCount;
             document.getElementById('total-checks').textContent = data.check_count || 0;
@@ -3320,6 +3370,7 @@
                             <td>
                                 <div class="target-actions">
                                     <button class="btn btn-secondary btn-sm" data-target="${escapeHtml(name)}" onclick="handleTargetAction(this, 'recheck')" title="Recheck">🔄</button>
+                                    <button class="btn btn-secondary btn-sm" data-target="${escapeHtml(name)}" onclick="handleTargetAction(this, 'selective')" title="Selective check">🎯</button>
                                     <button class="btn btn-secondary btn-sm" data-target="${escapeHtml(name)}" onclick="handleTargetAction(this, 'analysis')" title="Follow analysis">📊</button>
                                     <button class="btn btn-secondary btn-sm" data-target="${escapeHtml(name)}" onclick="handleTargetAction(this, 'trends')" title="Historical trends">📈</button>
                                     <button class="btn btn-secondary btn-sm" data-target="${escapeHtml(name)}" onclick="handleTargetAction(this, 'gallery')" title="Media gallery">🖼️</button>
@@ -3354,6 +3405,7 @@
                         <td>
                             <div class="target-actions">
                                 <button class="btn btn-secondary btn-sm" data-target="${escapeHtml(name)}" onclick="handleTargetAction(this, 'recheck')" title="Recheck">🔄</button>
+                                <button class="btn btn-secondary btn-sm" data-target="${escapeHtml(name)}" onclick="handleTargetAction(this, 'selective')" title="Selective check">🎯</button>
                                 <button class="btn btn-secondary btn-sm" data-target="${escapeHtml(name)}" onclick="handleTargetAction(this, 'analysis')" title="Follow analysis">📊</button>
                                 <button class="btn btn-secondary btn-sm" data-target="${escapeHtml(name)}" onclick="handleTargetAction(this, 'trends')" title="Historical trends">📈</button>
                                 <button class="btn btn-secondary btn-sm" data-target="${escapeHtml(name)}" onclick="handleTargetAction(this, 'gallery')" title="Media gallery">🖼️</button>
@@ -5828,9 +5880,59 @@
             }
         }
 
+        // Opens the Selective Check modal populated with all configured targets
+        function openSelectiveCheckModal(preselectedTarget = '') {
+            if (dashboardData && dashboardData.offline_only) {
+                showToast('Offline viewer mode is active — checks are disabled.', 'error');
+                return;
+            }
+            const select = document.getElementById('selective-check-target');
+            if (!select) return;
+            const targetNames = Object.keys((dashboardData && dashboardData.targets) || {}).sort();
+            const opts = targetNames.map(name => `<option value="${escapeHtml(name)}">@${escapeHtml(name)}</option>`);
+            opts.push('<option value="">All running targets</option>');
+            select.innerHTML = opts.join('');
+            if (preselectedTarget && targetNames.includes(preselectedTarget)) {
+                select.value = preselectedTarget;
+            } else if (targetNames.length > 0) {
+                select.value = targetNames[0];
+            }
+            const scopeEl = document.getElementById('selective-check-scope');
+            if (scopeEl) scopeEl.value = 'followings_only';
+            showModal('selective-check');
+        }
+
+        // Submits a one-shot selective recheck to /api/trigger-check with the chosen target and scope
+        async function submitSelectiveCheck() {
+            const targetEl = document.getElementById('selective-check-target');
+            const scopeEl = document.getElementById('selective-check-scope');
+            const target = targetEl ? targetEl.value : '';
+            const scope = scopeEl ? scopeEl.value : 'all';
+            try {
+                const payload = { scope };
+                if (target) payload.target = target;
+                const res = await fetch('/api/trigger-check', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    showToast(data.error || data.message || 'Selective check failed', 'error');
+                    return;
+                }
+                hideModal('selective-check');
+                showToast(data.message || 'Selective check triggered!');
+                fetchStatus();
+            } catch (err) {
+                showToast('Failed to trigger selective check', 'error');
+            }
+        }
+
         function handleTargetAction(button, action) {
             const username = button.dataset.target;
             if (action === 'recheck') triggerCheck(username);
+            else if (action === 'selective') openSelectiveCheckModal(username);
             else if (action === 'analysis') showFollowAnalysis(username);
             else if (action === 'trends') showTargetTrends(username);
             else if (action === 'gallery') showMediaGallery(username);

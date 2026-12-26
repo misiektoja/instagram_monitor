@@ -926,6 +926,7 @@ MULTI_TARGET_SERIALIZE_HTTP = False
 DASHBOARD_ENABLED = False
 WEB_DASHBOARD_ENABLED = False
 WEB_DASHBOARD_OFFLINE_ONLY = False
+WEB_DASHBOARD_AUTO_START = False
 WEB_DASHBOARD_PORT = 8000
 WEB_DASHBOARD_HOST = '127.0.0.1'
 WEB_DASHBOARD_ALLOWED_HOSTS = []
@@ -1121,6 +1122,14 @@ WEB_DASHBOARD_DATA = {
 WEB_DASHBOARD_MONITOR_THREADS = {}  # Active monitoring threads by username
 WEB_DASHBOARD_STOP_EVENTS = {}  # Stop events for each monitoring thread
 WEB_DASHBOARD_RECHECK_EVENTS = {}  # Recheck events for each monitoring thread
+WEB_DASHBOARD_RECHECK_SCOPES = {}  # Optional one-shot scope per target ('all', 'followings_only', 'followers_only', 'posts_only')
+VALID_RECHECK_SCOPES = ("all", "followings_only", "followers_only", "posts_only")
+RECHECK_SCOPE_LABELS = {
+    "all": "Full check",
+    "followings_only": "Following only",
+    "followers_only": "Followers only",
+    "posts_only": "Posts & Stories only",
+}
 WEB_DASHBOARD_MEDIA_FILES = {}  # Registered media tokens mapped to canonical files
 WEB_DASHBOARD_MEDIA_LIMIT = 1000
 
@@ -3600,6 +3609,7 @@ def create_web_dashboard_app():
             data['exposure'] = get_dashboard_exposure_summary()
             data['watchlist_hits_count'] = get_watchlist_hits_count()
             data['offline_only'] = bool(WEB_DASHBOARD_OFFLINE_ONLY)
+            data['auto_start'] = bool(WEB_DASHBOARD_AUTO_START)
 
             # Substitute values but preserve real username keys; add display_name for UI
             if 'targets' in data:
@@ -4104,6 +4114,10 @@ def create_web_dashboard_app():
             return jsonify({'success': False, 'error': 'Offline viewer mode is active — Instagram requests are disabled.'}), 403  # type: ignore
         data = flask_request.get_json(silent=True) or {}  # type: ignore
         target = data.get('target')
+        scope = str(data.get('scope') or 'all').strip().lower()
+        if scope not in VALID_RECHECK_SCOPES:
+            return jsonify({'success': False, 'error': f"Invalid scope '{scope}'. Must be one of: {', '.join(VALID_RECHECK_SCOPES)}"}), 400  # type: ignore
+        scope_label = RECHECK_SCOPE_LABELS.get(scope, 'Full check')
 
         if target:
             try:
@@ -4114,30 +4128,60 @@ def create_web_dashboard_app():
                 # codeql[py/stack-trace-exposure]
                 return jsonify({'success': False, 'error': str(e)}), 400  # type: ignore
             with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
-                if target in WEB_DASHBOARD_RECHECK_EVENTS:
-                    WEB_DASHBOARD_RECHECK_EVENTS[target].set()
-                    if CHECK_POSTS_IN_HOURS_RANGE:
-                        msg = "Recheck triggered (will override hours range for the next cycle)"
+                is_running = target in WEB_DASHBOARD_RECHECK_EVENTS
+                is_configured = target in WEB_DASHBOARD_DATA.get('targets', {})
+                if is_running or is_configured:
+                    if scope == 'all':
+                        WEB_DASHBOARD_RECHECK_SCOPES.pop(target, None)
                     else:
-                        msg = "Recheck triggered"
+                        WEB_DASHBOARD_RECHECK_SCOPES[target] = scope
+                if is_running:
+                    WEB_DASHBOARD_RECHECK_EVENTS[target].set()
+                    scope_note = f" [{scope_label}]" if scope != 'all' else ""
+                    if CHECK_POSTS_IN_HOURS_RANGE:
+                        msg = f"Recheck triggered{scope_note} (will override hours range for the next cycle)"
+                    else:
+                        msg = f"Recheck triggered{scope_note}"
+                    success = True
+                elif is_configured:
+                    success = False
+                    msg = ""
+                else:
+                    msg = f"Recheck failed: target not found"
+                    success = False
+            if not is_running and is_configured:
+                # Start the standby/stopped target on-demand with the requested one-shot scope
+                scope_note = f" [{scope_label}]" if scope != 'all' else ""
+                if start_monitoring_for_target(target):
+                    update_ui_data(is_monitoring=True)
+                    msg = f"Started target{scope_note}"
                     success = True
                 else:
-                    msg = f"Recheck failed: target not running"
+                    with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
+                        WEB_DASHBOARD_RECHECK_SCOPES.pop(target, None)
+                    msg = "Recheck failed: could not start target"
                     success = False
             log_activity(msg, user=target)
         else:
             # Trigger all
+            with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
+                for t_name in list(WEB_DASHBOARD_RECHECK_EVENTS.keys()):
+                    if scope == 'all':
+                        WEB_DASHBOARD_RECHECK_SCOPES.pop(t_name, None)
+                    else:
+                        WEB_DASHBOARD_RECHECK_SCOPES[t_name] = scope
             success = recheck_all_targets()
             if success:
+                scope_note = f" [{scope_label}]" if scope != 'all' else ""
                 if CHECK_POSTS_IN_HOURS_RANGE:
-                    msg = "Recheck all triggered (will override hours range for the next cycle)"
+                    msg = f"Recheck all triggered{scope_note} (will override hours range for the next cycle)"
                 else:
-                    msg = "Recheck all triggered"
+                    msg = f"Recheck all triggered{scope_note}"
                 log_activity(msg)
             else:
                 msg = "Recheck failed: requires at least 1 monitored user"
 
-        return jsonify({'success': success, 'message': msg})  # type: ignore
+        return jsonify({'success': success, 'message': msg, 'scope': scope})  # type: ignore
 
     @app.route('/api/targets', methods=['GET', 'POST'])  # type: ignore[misc]
     def api_targets():  # type: ignore[return]
@@ -15697,6 +15741,27 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
     _thread_local.in_partial_line = False  # Track partial line prints
     update_ui_data(targets={user: {'status': 'Starting'}})
 
+    # Consume any pending one-shot selective scope requested before this startup pass
+    with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
+        startup_recheck_scope = WEB_DASHBOARD_RECHECK_SCOPES.pop(user, "all")
+    startup_force_followings = startup_recheck_scope == "followings_only"
+    startup_force_followers = startup_recheck_scope == "followers_only"
+    if startup_recheck_scope == "followings_only":
+        skip_followings = False
+        skip_follow_changes = False
+        skip_followers = True
+        skip_getting_story_details = True
+        skip_getting_posts_details = True
+    elif startup_recheck_scope == "followers_only":
+        skip_followers = False
+        skip_follow_changes = False
+        skip_followings = True
+        skip_getting_story_details = True
+        skip_getting_posts_details = True
+    elif startup_recheck_scope == "posts_only":
+        skip_followers = True
+        skip_followings = True
+
     # A persisted account stop must be checked before a client, session or target request is created
     if not skip_session and SESSION_USERNAME:
         breaker = circuit_breaker_state()
@@ -16128,7 +16193,7 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
             except Exception as e:
                 print_recovery_error(e, context="file_write", summary=f"Could not write the CSV entry to '{csv_file_name}': {e}")
 
-    if not skip_session and not skip_followers and can_view and followers_count is not None and ((followers_count != followers_old_count) or (followers_count > 0 and not followers) or FOLLOWERS_CHURN_DETECTION):
+    if not skip_session and not skip_followers and can_view and followers_count is not None and ((followers_count != followers_old_count) or (followers_count > 0 and not followers) or FOLLOWERS_CHURN_DETECTION or startup_force_followers):
         # Fetch followers if count changed, list is empty or detailed logging is enabled
         if FOLLOWERS_CHURN_DETECTION and followers_count > 5000:
             warning = f"High follower count ({followers_count})! This may increase rate limit risk with detailed logging."
@@ -16170,10 +16235,11 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
             retry_in = startup_retry_delay(user, error_msg)
             print(f"* Error while getting followers: {error_msg}{startup_retry_note(retry_in)}")
             print_fix_hint(error_msg)
+            log_activity(f"Error while getting followers: {error_msg}", user=user, level='error')
+            update_ui_data(targets={user: {'status': 'Error: ' + error_msg, 'download_progress': None}})
             if retry_in is not None:
                 return retry_startup(user, retry_in, csv_file_name, manual_recheck, stop_event)
-            update_ui_data(targets={user: {'status': 'Error: ' + error_msg}})
-            if threading.current_thread() is threading.main_thread():
+            if threading.current_thread() is threading.main_thread() and not WEB_DASHBOARD_ENABLED:
                 sys.exit(1)
             else:
                 return
@@ -16273,7 +16339,7 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
             except Exception as e:
                 print_recovery_error(e, context="file_write", summary=f"Could not write the CSV entry to '{csv_file_name}': {e}")
 
-    if not skip_session and not skip_followings and can_view and followings_count is not None and ((followings_count != followings_old_count) or (followings_count > 0 and not followings) or FOLLOWERS_CHURN_DETECTION):
+    if not skip_session and not skip_followings and can_view and followings_count is not None and ((followings_count != followings_old_count) or (followings_count > 0 and not followings) or FOLLOWERS_CHURN_DETECTION or startup_force_followings):
         # Fetch followings if count changed, list is empty or detailed logging is enabled
         if FOLLOWERS_CHURN_DETECTION and followings_count > 5000:
             warning = f"High following count ({followings_count})! This may increase rate limit risk with detailed logging."
@@ -16315,10 +16381,11 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
             retry_in = startup_retry_delay(user, error_msg)
             print(f"* Error while getting followings: {error_msg}{startup_retry_note(retry_in)}")
             print_fix_hint(error_msg)
+            log_activity(f"Error while getting followings: {error_msg}", user=user, level='error')
+            update_ui_data(targets={user: {'status': 'Error: ' + error_msg, 'download_progress': None}})
             if retry_in is not None:
                 return retry_startup(user, retry_in, csv_file_name, manual_recheck, stop_event)
-            update_ui_data(targets={user: {'status': 'Error: ' + error_msg}})
-            if threading.current_thread() is threading.main_thread():
+            if threading.current_thread() is threading.main_thread() and not WEB_DASHBOARD_ENABLED:
                 sys.exit(1)
             else:
                 return
@@ -16917,6 +16984,27 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
         skip_getting_story_details = SKIP_GETTING_STORY_DETAILS
         skip_getting_posts_details = SKIP_GETTING_POSTS_DETAILS
         get_more_post_details = GET_MORE_POST_DETAILS
+
+        # Apply any pending one-shot selective recheck scope requested via the Web Dashboard
+        with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
+            active_recheck_scope = WEB_DASHBOARD_RECHECK_SCOPES.pop(user, "all")
+        force_followings_fetch = active_recheck_scope == "followings_only"
+        force_followers_fetch = active_recheck_scope == "followers_only"
+        if active_recheck_scope == "followings_only":
+            skip_followings = False
+            skip_follow_changes = False
+            skip_followers = True
+            skip_getting_story_details = True
+            skip_getting_posts_details = True
+        elif active_recheck_scope == "followers_only":
+            skip_followers = False
+            skip_follow_changes = False
+            skip_followings = True
+            skip_getting_story_details = True
+            skip_getting_posts_details = True
+        elif active_recheck_scope == "posts_only":
+            skip_followers = True
+            skip_followings = True
         csv_file_name = get_target_paths(user)[0]
         if isinstance(sys.stdout, Logger):
             if DISABLE_LOGGING:
@@ -17124,7 +17212,7 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
                     return
                 continue
 
-            if followings_count is not None and followings_old_count is not None and (int(followings_count) != int(followings_old_count) or FOLLOWERS_CHURN_DETECTION):
+            if followings_count is not None and followings_old_count is not None and (int(followings_count) != int(followings_old_count) or FOLLOWERS_CHURN_DETECTION or force_followings_fetch):
                 if FOLLOWERS_CHURN_DETECTION and followings_count > 5000:
                     warning = f"High following count ({followings_count})! Detailed logging may increase rate limit risk."
                     log_activity(warning, user=user, level='system')
@@ -17208,6 +17296,8 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
                         error_msg = format_error_message(e)
                         session_flagged = note_authenticated_failure(error_msg, user, bot)
                         print_recovery_error(error_msg, summary=f"Error while processing followings: {error_msg}", with_fix=not session_flagged)
+                        log_activity(f"Error while processing followings: {error_msg}", user=user, level='error')
+                        update_ui_data(targets={user: {'status': 'Error: ' + error_msg, 'download_progress': None}})
                         # A flag on any endpoint pauses or exits like one on the profile lookup
                         if session_flagged:
                             if not handle_flagged_session(user, error_msg, bot, stop_event, session_refresh_generation):
@@ -17271,7 +17361,7 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
                 print(f"\nCheck interval:\t\t\t\t{check_window_text()}")
                 print_cur_ts()
 
-            if followers_count is not None and followers_old_count is not None and (int(followers_count) != int(followers_old_count) or FOLLOWERS_CHURN_DETECTION):
+            if followers_count is not None and followers_old_count is not None and (int(followers_count) != int(followers_old_count) or FOLLOWERS_CHURN_DETECTION or force_followers_fetch):
                 if FOLLOWERS_CHURN_DETECTION and followers_count > 5000:
                     warning = f"High follower count ({followers_count})! Detailed logging may increase rate limit risk."
                     log_activity(warning, user=user, level='system')
@@ -17356,6 +17446,8 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
                         error_msg = format_error_message(e)
                         session_flagged = note_authenticated_failure(error_msg, user, bot)
                         print_recovery_error(error_msg, summary=f"Error while processing followers: {error_msg}", with_fix=not session_flagged)
+                        log_activity(f"Error while processing followers: {error_msg}", user=user, level='error')
+                        update_ui_data(targets={user: {'status': 'Error: ' + error_msg, 'download_progress': None}})
                         # A flag on any endpoint pauses or exits like one on the profile lookup
                         if session_flagged:
                             if not handle_flagged_session(user, error_msg, bot, stop_event, session_refresh_generation):
@@ -23284,7 +23376,7 @@ def apply_session_identity_cli_overrides(args: argparse.Namespace) -> None:
 # Parses configuration and command-line options then starts the selected operation
 def run_main():
     global CLI_CONFIG_PATH, CONFIG_DISCOVERY_DISABLED, CONFIG_DISCOVERED_IN_CWD, DOTENV_FILE, LOCAL_TIMEZONE, LIVENESS_REMINDER_SECONDS, SESSION_USERNAME, SESSION_PASSWORD, CSV_FILE, DISABLE_LOGGING, INSTA_LOGFILE, OUTPUT_DIR, STATUS_NOTIFICATION, FOLLOWERS_NOTIFICATION, ERROR_NOTIFICATION, INSTA_CHECK_INTERVAL, DETECT_CHANGED_PROFILE_PIC, RANDOM_SLEEP_DIFF_LOW, RANDOM_SLEEP_DIFF_HIGH, imgcat_exe, SKIP_SESSION, SKIP_FOLLOWERS, SKIP_FOLLOWINGS, SKIP_FOLLOW_CHANGES, SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, DETECT_COLLAB_POSTS, FETCH_REELS, SMTP_PASSWORD, stdout_bck, PROFILE_PIC_FILE_EMPTY, USER_AGENT, USER_AGENT_MOBILE, HTTP_BACKEND, CURL_CFFI_IMPERSONATE, FOLLOW_LIST_SOURCE, IDENTITY_BUDGET_PER_DAY, CIRCUIT_BREAKER, BE_HUMAN, ENABLE_JITTER, START_TIME_SCRIPT
-    global DEBUG_MODE, VERBOSE_MODE, HOURS_VERBOSE, DASHBOARD_MODE, DASHBOARD_ENABLED, WEB_DASHBOARD_ENABLED, WEB_DASHBOARD_OFFLINE_ONLY, FOLLOWERS_CHURN_DETECTION, WEBHOOK_ENABLED, WEBHOOK_URL, WEBHOOK_PROVIDER, WEBHOOK_STATUS_NOTIFICATION, WEBHOOK_FOLLOWERS_NOTIFICATION, WEBHOOK_ERROR_NOTIFICATION, DASHBOARD_CONSOLE, DASHBOARD_DATA, FOLLOWERS_CHURN_AUTODISABLED, FOLLOWERS_CHURN_AUTODISABLED_REASON
+    global DEBUG_MODE, VERBOSE_MODE, HOURS_VERBOSE, DASHBOARD_MODE, DASHBOARD_ENABLED, WEB_DASHBOARD_ENABLED, WEB_DASHBOARD_OFFLINE_ONLY, WEB_DASHBOARD_AUTO_START, FOLLOWERS_CHURN_DETECTION, WEBHOOK_ENABLED, WEBHOOK_URL, WEBHOOK_PROVIDER, WEBHOOK_STATUS_NOTIFICATION, WEBHOOK_FOLLOWERS_NOTIFICATION, WEBHOOK_ERROR_NOTIFICATION, DASHBOARD_CONSOLE, DASHBOARD_DATA, FOLLOWERS_CHURN_AUTODISABLED, FOLLOWERS_CHURN_AUTODISABLED_REASON
     global WEB_DASHBOARD_HOST, WEB_DASHBOARD_PORT, WEB_DASHBOARD_TEMPLATE_DIR, mode_of_the_tool, DOWNLOAD_THUMBNAILS, THUMBNAILS_FORCED_BY_WEB, COLORED_OUTPUT, COLOR_THEME, TIME_FORMAT_12H, TRUNCATE_CHARS
     global PROXY_ENABLED, PROXY_URL, PROXY_CERT_PATH, PROXY_WEBHOOKS, PROXY_MEDIA, ADVANCED_FOLLOWER_FETCH, ADVANCED_FOLLOWEE_FETCH
     global SECRET_SOURCES, EXPORTED_SECRET_KEYS
@@ -23810,6 +23902,20 @@ def run_main():
         action="store_true",
         default=None,
         help="Open web dashboard in 100%% offline read-only mode (inspect saved data without sending any Instagram requests)"
+    )
+    web_opts.add_argument(
+        "--auto-start",
+        dest="web_dashboard_auto_start",
+        action="store_true",
+        default=None,
+        help="Automatically start monitoring targets when launching the web dashboard (default: paused until Play is clicked)"
+    )
+    web_opts.add_argument(
+        "--start-paused",
+        dest="web_dashboard_start_paused",
+        action="store_true",
+        default=None,
+        help="Start the web dashboard in standby mode with all targets paused until you press Start (default)"
     )
     web_opts.add_argument(
         "--no-web-dashboard",
@@ -24408,6 +24514,11 @@ def run_main():
         WEB_DASHBOARD_ENABLED = False
         WEB_DASHBOARD_OFFLINE_ONLY = False
 
+    if args.web_dashboard_auto_start is True:
+        WEB_DASHBOARD_AUTO_START = True
+    if args.web_dashboard_start_paused is True:
+        WEB_DASHBOARD_AUTO_START = False
+
     if args.web_dashboard_port:
         WEB_DASHBOARD_PORT = args.web_dashboard_port
 
@@ -24919,6 +25030,29 @@ def run_main():
         signal.signal(signal.SIGABRT, decrease_check_signal_handler)
         signal.signal(signal.SIGHUP, reload_secrets_signal_handler)
 
+    # In Web Dashboard mode, stay in standby (0 requests) until the user explicitly presses Play / Selective Check,
+    # unless --auto-start or WEB_DASHBOARD_AUTO_START = True was configured.
+    if WEB_DASHBOARD_ENABLED and not WEB_DASHBOARD_AUTO_START:
+        for user in targets:
+            update_ui_data(targets={user: {'status': 'Stopped'}})
+        update_ui_data(is_monitoring=False)
+        log_activity("Started in standby mode — click Start or Selective Check to begin monitoring", level='system')
+        print("\n" + "═" * 80)
+        print("     INSTAGRAM MONITOR - WEB DASHBOARD (STANDBY / PAUSED)")
+        print("═" * 80)
+        print("\n* Mode:   Paused at startup (0 Instagram requests until you press Start)")
+        print(f"* Web UI: {_web_dashboard_browser_url()}")
+        print("  Press ▶️ Start All, ▶️ on a target, or 🎯 Selective Check in the Web UI when ready.")
+        print("\n" + "─" * 80)
+        print("Press Ctrl+C to exit\n")
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            for u in list(WEB_DASHBOARD_STOP_EVENTS.keys()):
+                stop_monitoring_for_target(u)
+            sys.exit(0)
+
     recovery_ready = recover_account_on_startup()
     if not recovery_ready:
         if not WEB_DASHBOARD_ENABLED:
@@ -24961,27 +25095,39 @@ def run_main():
                 stop_monitoring_for_target(u)
             sys.exit(0)
     elif len(targets) == 1:
-        # Integrated Mode Stop Event registration
-        stop_event = threading.Event()
         user = targets[0]
-        if DASHBOARD_ENABLED or WEB_DASHBOARD_ENABLED:
-            with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
-                WEB_DASHBOARD_RECHECK_EVENTS[user] = threading.Event()
-        with WEB_DASHBOARD_MONITOR_LOCK:
-            WEB_DASHBOARD_STOP_EVENTS[user] = stop_event
-            WEB_DASHBOARD_MONITOR_THREADS[user] = threading.current_thread()
-
-        try:
-            instagram_monitor_user(user, csv_files_by_user.get(user, CSV_FILE), SKIP_SESSION, SKIP_FOLLOWERS, SKIP_FOLLOWINGS, SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, user_root_path=OUTPUT_DIR, stop_event=stop_event, skip_follow_changes=SKIP_FOLLOW_CHANGES)
-        finally:
-            if DASHBOARD_ENABLED or WEB_DASHBOARD_ENABLED:
+        if WEB_DASHBOARD_ENABLED:
+            # Run the single target in a managed worker thread so an HTTP 429, stop action or circuit breaker
+            # never terminates the local Web Dashboard server mid-session.
+            start_monitoring_for_target(user)
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                for u in list(WEB_DASHBOARD_STOP_EVENTS.keys()):
+                    stop_monitoring_for_target(u)
+                sys.exit(0)
+        else:
+            # Integrated Mode Stop Event registration
+            stop_event = threading.Event()
+            if DASHBOARD_ENABLED:
                 with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
-                    WEB_DASHBOARD_RECHECK_EVENTS.pop(user, None)
+                    WEB_DASHBOARD_RECHECK_EVENTS[user] = threading.Event()
             with WEB_DASHBOARD_MONITOR_LOCK:
-                if WEB_DASHBOARD_STOP_EVENTS.get(user) is stop_event:
-                    WEB_DASHBOARD_STOP_EVENTS.pop(user, None)
-                if WEB_DASHBOARD_MONITOR_THREADS.get(user) is threading.current_thread():
-                    WEB_DASHBOARD_MONITOR_THREADS.pop(user, None)
+                WEB_DASHBOARD_STOP_EVENTS[user] = stop_event
+                WEB_DASHBOARD_MONITOR_THREADS[user] = threading.current_thread()
+
+            try:
+                instagram_monitor_user(user, csv_files_by_user.get(user, CSV_FILE), SKIP_SESSION, SKIP_FOLLOWERS, SKIP_FOLLOWINGS, SKIP_GETTING_STORY_DETAILS, SKIP_GETTING_POSTS_DETAILS, GET_MORE_POST_DETAILS, user_root_path=OUTPUT_DIR, stop_event=stop_event, skip_follow_changes=SKIP_FOLLOW_CHANGES)
+            finally:
+                if DASHBOARD_ENABLED:
+                    with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
+                        WEB_DASHBOARD_RECHECK_EVENTS.pop(user, None)
+                with WEB_DASHBOARD_MONITOR_LOCK:
+                    if WEB_DASHBOARD_STOP_EVENTS.get(user) is stop_event:
+                        WEB_DASHBOARD_STOP_EVENTS.pop(user, None)
+                    if WEB_DASHBOARD_MONITOR_THREADS.get(user) is threading.current_thread():
+                        WEB_DASHBOARD_MONITOR_THREADS.pop(user, None)
     else:
         stagger = args.targets_stagger if args.targets_stagger is not None else MULTI_TARGET_STAGGER
         jitter = args.targets_stagger_jitter if args.targets_stagger_jitter is not None else MULTI_TARGET_STAGGER_JITTER
