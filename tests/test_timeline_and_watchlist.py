@@ -898,3 +898,91 @@ class TestDashboardHydrationAndFollowChanges:
         search_resp = client.get("/api/history?target=alice&q=old_friend")
         assert search_resp.status_code == 200
         assert search_resp.get_json()["history"]["total"] == 1
+
+    # Partial REST comparisons suppress returning/already-tracked and omitted handles, logging only genuinely new accounts
+    def test_partial_rest_comparison_suppresses_false_positives_and_logs_summary(self, im_module, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(im_module, "OUTPUT_DIR", str(tmp_path), raising=False)
+        activities = []
+        monkeypatch.setattr(im_module, "log_activity", lambda msg, **kw: activities.append(msg))
+        monkeypatch.setattr(im_module, "send_notification_channels", lambda *a, **kw: (True, True))
+
+        # Seed timeline so old_returning has been seen multiple times previously
+        tl_path = im_module._follow_timeline_path("alice", is_multi=False)
+        im_module.record_follow_timeline_snapshot(tl_path, "followings", ["steady", "old_returning", "omitted_old"], reported_count=100, timestamp_iso="2025-12-10T10:00:00+00:00")
+        im_module.record_follow_timeline_snapshot(tl_path, "followings", ["steady", "old_returning", "omitted_old"], reported_count=100, timestamp_iso="2025-12-11T10:00:00+00:00")
+
+        # Add all three to watchlist: only genuinely brand_new should trigger an alert
+        im_module.add_watchlist_entry("old_returning")
+        im_module.add_watchlist_entry("omitted_old")
+        im_module.add_watchlist_entry("brand_new")
+
+        # Simulate save_username_baseline + compare on a partial REST slice (3 of 100)
+        partial_new = im_module.PaginatedUsernameResult(["steady", "old_returning", "brand_new"])
+        partial_new.complete = True
+        partial_new.reported_count = 100
+        im_module.record_follow_timeline_snapshot(tl_path, "followings", list(partial_new), reported_count=100, timestamp_iso="2025-12-12T10:00:00+00:00")
+
+        added_list, removed_list, *_ = im_module.compare_and_log_follower_changes(
+            "alice", "followings", ["steady", "omitted_old"], partial_new, ""
+        )
+        out = capsys.readouterr().out
+
+        assert "brand_new" in added_list
+        assert "old_returning" not in added_list
+        assert removed_list == ""
+        assert "Followings comparison (partial REST: 3 of 100): +1 newly discovered" in out
+        assert any("Followings comparison (partial REST: 3 of 100)" in a for a in activities)
+
+        # Watchlist only alerted on brand_new (not returning or omitted partial noise)
+        wl = im_module.get_watchlist_dashboard_payload(["alice"])
+        assert [(h["watched"], h["event"]) for h in wl["hits"]] == [("brand_new", "started_following")]
+
+    # Complete comparisons always record a comparison summary even when 0 changes occurred
+    def test_complete_comparison_always_logs_summary_even_with_zero_changes(self, im_module, monkeypatch, capsys):
+        activities = []
+        monkeypatch.setattr(im_module, "log_activity", lambda msg, **kw: activities.append(msg))
+        complete_list = im_module.PaginatedUsernameResult(["bob", "carol"])
+        complete_list.complete = True
+        complete_list.reported_count = 2
+
+        added_list, removed_list, *_ = im_module.compare_and_log_follower_changes(
+            "alice", "followers", ["bob", "carol"], complete_list, ""
+        )
+        out = capsys.readouterr().out
+        assert added_list == "" and removed_list == ""
+        assert "Followers comparison (complete: 2 of 2): +0 added, -0 removed" in out
+        assert any("Followers comparison (complete: 2 of 2): +0 added, -0 removed" in a for a in activities)
+
+    # Saved History captures unchanged-count comparisons and flags historical partial actual-count saves
+    def test_persisted_history_records_zero_delta_comparisons_and_partial_actual_saves(self, im_module, monkeypatch, tmp_path):
+        client = _client(im_module, monkeypatch, tmp_path, targets=["alice"])
+        log_dir = tmp_path / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / "instagram_monitor.log"
+        log_file.write_text(
+            "* Followings number changed by user alice from 2983 to 2984 (+1)\n"
+            "* Followings (2984) actual (2314) saved to file 'instagram_alice_followings.json'\n"
+            "\n"
+            "Added followings:\n"
+            "\n"
+            "- some_user [ https://www.instagram.com/some_user/ ]\n"
+            "\n"
+            "Timestamp: Sun 27 Dec 2026, 06:25:38 (elapsed: 10 minutes)\n"
+            "────────────────────────────────────────\n"
+            "* Followings comparison (partial REST: 2314 of 2984): +0 newly discovered (10 already-tracked returning, 5 partial omissions suppressed)\n"
+            "\n"
+            "Timestamp: Sun 27 Dec 2026, 07:00:00 (elapsed: 45 minutes)\n"
+            "────────────────────────────────────────\n"
+            "* Followers comparison (incomplete scan: 1800 of 2539): 0 newly discovered (2500 tracked)\n",
+            encoding="utf-8",
+        )
+
+        resp = client.get("/api/history?target=alice")
+        assert resp.status_code == 200
+        items = resp.get_json()["history"]["items"]
+        assert len(items) == 3
+        msgs = [it["message"] for it in items]
+        assert any("Followings comparison (partial REST: 2314 of 2984)" in m for m in msgs)
+        assert any("Followers comparison (incomplete scan: 1800 of 2539)" in m for m in msgs)
+        old_partial_save = next(it for it in items if "from 2983 to 2984" in it["message"])
+        assert old_partial_save["details"]["partial"] is True

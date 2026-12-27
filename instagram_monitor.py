@@ -7446,6 +7446,70 @@ def compare_and_log_follower_changes(user, change_type, old_list, new_list, csv_
             added.append(item)
             added_seen.add(item)
 
+    reported_count = getattr(new_list, "reported_count", None)
+    is_partial_rest = bool(
+        reported_count is not None
+        and int(reported_count) > 0
+        and len(new_set) < max(0, int(reported_count) - 10)
+    )
+
+    if is_partial_rest:
+        # On partial REST slices, suppress pagination omissions and returning already-tracked handles
+        timeline_bucket: Dict[str, Any] = {}
+        timeline_data: Optional[Dict[str, Any]] = None
+        try:
+            norm_user = normalize_instagram_username(user)
+            candidates = list(dict.fromkeys(
+                _follow_timeline_path_candidates(norm_user, is_multi=False)
+                + _follow_timeline_path_candidates(norm_user, is_multi=True)
+            ))
+            existing_paths = [p for p in candidates if os.path.isfile(p)]
+            if existing_paths:
+                newest_tl = max(existing_paths, key=lambda p: os.path.getmtime(p))
+                timeline_data = _read_follow_timeline_file(newest_tl)
+                raw_bucket = timeline_data.get(change_type, {})
+                if isinstance(raw_bucket, dict):
+                    timeline_bucket = raw_bucket
+        except Exception as e:
+            debug_print("Partial compare timeline lookup", user=user, error=sanitize_dashboard_error_text(e))
+
+        genuine_added: List[str] = []
+        for item in added:
+            try:
+                norm_item = normalize_instagram_username(str(item))
+            except ValueError:
+                continue
+            rec = timeline_bucket.get(norm_item)
+            if not isinstance(rec, dict):
+                genuine_added.append(item)
+            elif int(rec.get("seen_count", 0) or 0) <= 1 and rec.get("last_event") in ("added", "first_seen"):
+                genuine_added.append(item)
+
+        suppressed_returning = max(0, len(added) - len(genuine_added))
+        suppressed_omissions = len(removed)
+        summary_msg = (
+            f"{change_type.capitalize()} comparison (partial REST: {len(new_set)} of {int(reported_count)}): "
+            f"+{len(genuine_added)} newly discovered "
+            f"({suppressed_returning} already-tracked returning, {suppressed_omissions} partial omissions suppressed)"
+        )
+        print(f"* {summary_msg}")
+        log_activity(summary_msg, user=user, level='update' if genuine_added else 'system')
+        added = genuine_added
+        removed = []
+
+        if timeline_data is not None:
+            try:
+                check_watchlist_absent_removals(user, change_type, timeline_data)
+            except Exception as e:
+                debug_print("Watchlist absent check", user=user, error=sanitize_dashboard_error_text(e))
+    elif reported_count is not None:
+        summary_msg = (
+            f"{change_type.capitalize()} comparison (complete: {len(new_set)} of {int(reported_count)}): "
+            f"+{len(added)} added, -{len(removed)} removed"
+        )
+        print(f"* {summary_msg}")
+        log_activity(summary_msg, user=user, level='update' if (added or removed) else 'system')
+
     added_list = ""
     removed_list = ""
     added_list_html = ""
@@ -7455,7 +7519,7 @@ def compare_and_log_follower_changes(user, change_type, old_list, new_list, csv_
     added_mbody = ""
     removed_mbody = ""
 
-    if old_list != new_list:
+    if removed or added:
         print()
 
         if removed:
@@ -15328,6 +15392,7 @@ def follow_list_generator(bot, profile, kind: str, record_exposure: bool = False
 class PaginatedUsernameResult(list):
     complete = False
     duplicates_skipped = 0
+    reported_count = None
 
 
 # Returns whether a fetched username list is safe to compare or persist
@@ -15338,6 +15403,8 @@ def is_complete_username_baseline(result, reported_count):
 # Marks a fetched list unusable as a baseline when it is short of Instagram's own count and would shrink the saved
 # list, which is how a stalled browser dialog looks. Clearing the complete flag stops it being saved or compared
 def reject_shrinking_username_baseline(result, reported_count, previous, kind: str, user: str = "") -> None:
+    if isinstance(result, PaginatedUsernameResult):
+        result.reported_count = reported_count
     if not getattr(result, 'complete', False) or not previous:
         return
     prev_unique = len(set(previous))
@@ -16260,9 +16327,9 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
             except Exception as e:
                 print_recovery_error(e, context="file_write", summary=f"Cannot save list of followers to '{insta_followers_file}' file: {e}")
 
-    # Compare followers: either count changed OR detailed logging detected a difference
-    should_compare_followers = is_complete_username_baseline(followers, followers_count) and followers_baseline_available and ((followers_count != followers_old_count) or (FOLLOWERS_CHURN_DETECTION and followers != followers_old))
-    if should_compare_followers and (followers != followers_old) and not skip_session and not skip_followers and can_view and ((followers and followers_count > 0) or (not followers and followers_count == 0)):
+    # Compare followers: either count changed, selective check forced a comparison, or detailed logging detected a difference
+    should_compare_followers = is_complete_username_baseline(followers, followers_count) and followers_baseline_available and ((followers_count != followers_old_count) or (FOLLOWERS_CHURN_DETECTION and followers != followers_old) or startup_force_followers)
+    if should_compare_followers and (followers != followers_old or startup_force_followers) and not skip_session and not skip_followers and can_view and ((followers and followers_count > 0) or (not followers and followers_count == 0)):
         if not skip_follow_changes:
             added_followers_list, removed_followers_list, added_followers_list_html, removed_followers_list_html, added_followers_list_webhook, removed_followers_list_webhook, added_followers_mbody, removed_followers_mbody = compare_and_log_follower_changes(
                 user, "followers", followers_old, followers, csv_file_name
@@ -16406,8 +16473,8 @@ def _run_instagram_monitor_pass(user, csv_file_name, skip_session, skip_follower
             except Exception as e:
                 print_recovery_error(e, context="file_write", summary=f"Cannot save list of followings to '{insta_followings_file}' file: {e}")
 
-    should_compare_followings = is_complete_username_baseline(followings, followings_count) and followings_baseline_available and ((followings_count != followings_old_count) or (FOLLOWERS_CHURN_DETECTION and followings != followings_old))
-    if should_compare_followings and (followings != followings_old) and not skip_session and not skip_followings and can_view and ((followings and followings_count > 0) or (not followings and followings_count == 0)):
+    should_compare_followings = is_complete_username_baseline(followings, followings_count) and followings_baseline_available and ((followings_count != followings_old_count) or (FOLLOWERS_CHURN_DETECTION and followings != followings_old) or startup_force_followings)
+    if should_compare_followings and (followings != followings_old or startup_force_followings) and not skip_session and not skip_followings and can_view and ((followings and followings_count > 0) or (not followings and followings_count == 0)):
         if not skip_follow_changes:
             added_followings_list, removed_followings_list, added_followings_list_html, removed_followings_list_html, added_followings_list_webhook, removed_followings_list_webhook, added_followings_mbody, removed_followings_mbody = compare_and_log_follower_changes(
                 user, "followings", followings_old, followings, csv_file_name
@@ -20723,6 +20790,9 @@ def get_persisted_history(
     log_interesting = (
         "followers number changed",
         "followings number changed",
+        "followers list changed",
+        "followings list changed",
+        "selective check",
         "added follower",
         "removed follower",
         "started following",
@@ -20737,14 +20807,18 @@ def get_persisted_history(
         "collab",
     )
     log_block_note_tokens = (
+        "followers comparison",
+        "followings comparison",
         "list came back with",
         "incomplete followers list",
         "incomplete followings list",
         "timeline harvested",
+        "partial rest",
     )
     ts_re = re.compile(r"^Timestamp:\s+(.+?)(?:\s+\(elapsed:.*\))?$")
     section_re = re.compile(r"^(added|new|removed)\s+(followers|followings)\s*:\s*$", re.IGNORECASE)
     bullet_re = re.compile(r"^-\s+([A-Za-z0-9._]+)(?:\s+\[|$)")
+    actual_saved_re = re.compile(r"^(followers|followings)\s*\((\d+)\)\s*actual\s*\((\d+)\)\s*saved\b", re.IGNORECASE)
 
     for target in selected_targets:
         try:
@@ -20798,15 +20872,116 @@ def get_persisted_history(
                 continue
             try:
                 with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                    # Read bounded tail to stay fast on long-lived logs
-                    lines = f.readlines()[-6000:]
+                    # Read generous bounded tail so historical comparisons stay visible even on large logs
+                    lines = f.readlines()[-50000:]
             except OSError:
                 continue
             pending: List[str] = []
             block_added: Dict[str, List[str]] = {"followers": [], "followings": []}
             block_removed: Dict[str, List[str]] = {"followers": [], "followings": []}
             block_notes: List[str] = []
+            block_partial_rels: set[str] = set()
             active_section: Optional[Tuple[str, str]] = None
+            last_seen_ts_text = ""
+
+            def _flush_log_block(
+                ts_text_val: str,
+                _user: str = user,
+                _display_user: str = display_user,
+                _raw_target_val: str = raw_target_val,
+                _tl_index: Dict[str, List[Tuple[float, str, bool, str]]] = tl_index,
+            ) -> None:
+                nonlocal pending, block_added, block_removed, block_notes, block_partial_rels, active_section
+                ts_epoch = _parse_log_timestamp_epoch(ts_text_val)
+                # If a comparison ran without a count-change headline (e.g. unchanged count or selective check), promote one summary line per relation
+                existing_cats = {_classify_history_event(line_item) for line_item in pending}
+                for rel_cat in ("followers", "followings"):
+                    if rel_cat in existing_cats:
+                        continue
+                    rel_candidates = [
+                        n for n in block_notes
+                        if (rel_cat == "followers" and "follower" in n.casefold() and "following" not in n.casefold())
+                        or (rel_cat == "followings" and "following" in n.casefold())
+                    ]
+                    if rel_candidates:
+                        preferred = next((n for n in rel_candidates if "comparison" in n.casefold() or "harvested" in n.casefold()), rel_candidates[0])
+                        pending.append(preferred)
+                for item_line in pending:
+                    masked_msg = apply_privacy_substitutions(item_line)
+                    cat = _classify_history_event(item_line)
+                    dedup_key = (_user, ts_text_val, masked_msg)
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    ev_entry: Dict[str, Any] = {
+                        "timestamp": ts_text_val,
+                        "target": _display_user,
+                        "raw_target": _raw_target_val,
+                        "category": cat,
+                        "source": "log",
+                        "message": masked_msg,
+                    }
+                    if cat in ("followers", "followings"):
+                        added_list = list(dict.fromkeys(block_added[cat]))
+                        removed_list = list(dict.fromkeys(block_removed[cat]))
+                        harvested_list: List[str] = []
+                        rel_notes = [
+                            n for n in block_notes
+                            if (cat == "followers" and "follower" in n.casefold() and "following" not in n.casefold())
+                            or (cat == "followings" and "following" in n.casefold())
+                        ]
+                        has_partial_note = (
+                            cat in block_partial_rels
+                            or "partial rest" in item_line.casefold()
+                            or "incomplete" in item_line.casefold()
+                            or any(
+                                (
+                                    "list came back with" in n.casefold()
+                                    or "incomplete" in n.casefold()
+                                    or "harvested" in n.casefold()
+                                    or "partial rest" in n.casefold()
+                                )
+                                for n in rel_notes
+                            )
+                        )
+                        # Cross-match timeline events recorded during this exact iteration window
+                        if ts_epoch is not None and (not added_list and not removed_list):
+                            window_added: List[str] = []
+                            window_removed: List[str] = []
+                            window_harvested: List[str] = []
+                            for ev_ep, ev_t, ev_p, h in _tl_index.get(cat, []):
+                                if abs(ev_ep - ts_epoch) <= 180:
+                                    if ev_t in ("added", "re_added"):
+                                        if has_partial_note or ev_p:
+                                            if ev_t == "added":
+                                                window_harvested.append(h)
+                                        else:
+                                            window_added.append(h)
+                                    elif ev_t == "removed" and not ev_p:
+                                        window_removed.append(h)
+                            added_list = sorted(set(window_added))
+                            removed_list = sorted(set(window_removed))
+                            harvested_list = sorted(set(window_harvested))
+
+                        if added_list or removed_list or harvested_list or rel_notes or has_partial_note:
+                            ev_entry["details"] = {
+                                "relation": cat,
+                                "added": [apply_privacy_substitutions(h) for h in added_list[:200]],
+                                "added_total": len(added_list),
+                                "removed": [apply_privacy_substitutions(h) for h in removed_list[:200]],
+                                "removed_total": len(removed_list),
+                                "harvested": [apply_privacy_substitutions(h) for h in harvested_list[:200]],
+                                "harvested_total": len(harvested_list),
+                                "notes": [apply_privacy_substitutions(n) for n in rel_notes],
+                                "partial": bool(has_partial_note),
+                            }
+                    events.append(ev_entry)
+                pending = []
+                block_added = {"followers": [], "followings": []}
+                block_removed = {"followers": [], "followings": []}
+                block_notes = []
+                block_partial_rels = set()
+                active_section = None
 
             for raw_line in lines:
                 line = raw_line.strip()
@@ -20815,72 +20990,8 @@ def get_persisted_history(
                 m = ts_re.match(line)
                 if m:
                     ts_text = m.group(1).strip()
-                    ts_epoch = _parse_log_timestamp_epoch(ts_text)
-                    for item_line in pending:
-                        masked_msg = apply_privacy_substitutions(item_line)
-                        cat = _classify_history_event(item_line)
-                        dedup_key = (user, ts_text, masked_msg)
-                        if dedup_key in seen_keys:
-                            continue
-                        seen_keys.add(dedup_key)
-                        ev_entry: Dict[str, Any] = {
-                            "timestamp": ts_text,
-                            "target": display_user,
-                            "raw_target": raw_target_val,
-                            "category": cat,
-                            "source": "log",
-                            "message": masked_msg,
-                        }
-                        if cat in ("followers", "followings"):
-                            added_list = list(dict.fromkeys(block_added[cat]))
-                            removed_list = list(dict.fromkeys(block_removed[cat]))
-                            harvested_list: List[str] = []
-                            rel_notes = [
-                                n for n in block_notes
-                                if (cat == "followers" and "follower" in n.casefold() and "following" not in n.casefold())
-                                or (cat == "followings" and "following" in n.casefold())
-                            ]
-                            has_partial_note = any(
-                                ("list came back with" in n.casefold() or "incomplete" in n.casefold() or "harvested" in n.casefold())
-                                for n in rel_notes
-                            )
-                            # Cross-match timeline events recorded during this exact iteration window
-                            if ts_epoch is not None and (not added_list and not removed_list):
-                                window_added: List[str] = []
-                                window_removed: List[str] = []
-                                window_harvested: List[str] = []
-                                for ev_ep, ev_t, ev_p, h in tl_index.get(cat, []):
-                                    if abs(ev_ep - ts_epoch) <= 180:
-                                        if ev_t in ("added", "re_added"):
-                                            if has_partial_note or ev_p:
-                                                if ev_t == "added":
-                                                    window_harvested.append(h)
-                                            else:
-                                                window_added.append(h)
-                                        elif ev_t == "removed" and not ev_p:
-                                            window_removed.append(h)
-                                added_list = sorted(set(window_added))
-                                removed_list = sorted(set(window_removed))
-                                harvested_list = sorted(set(window_harvested))
-
-                            if added_list or removed_list or harvested_list or rel_notes:
-                                ev_entry["details"] = {
-                                    "relation": cat,
-                                    "added": [apply_privacy_substitutions(h) for h in added_list[:200]],
-                                    "added_total": len(added_list),
-                                    "removed": [apply_privacy_substitutions(h) for h in removed_list[:200]],
-                                    "removed_total": len(removed_list),
-                                    "harvested": [apply_privacy_substitutions(h) for h in harvested_list[:200]],
-                                    "harvested_total": len(harvested_list),
-                                    "notes": [apply_privacy_substitutions(n) for n in rel_notes],
-                                    "partial": bool(has_partial_note),
-                                }
-                        events.append(ev_entry)
-                    pending = []
-                    block_added = {"followers": [], "followings": []}
-                    block_removed = {"followers": [], "followings": []}
-                    block_notes = []
-                    active_section = None
+                    last_seen_ts_text = ts_text
+                    _flush_log_block(ts_text)
                     continue
 
                 if line.startswith("─"):
@@ -20909,12 +21020,26 @@ def get_persisted_history(
                     active_section = None
                     body = line[2:].strip()
                     lower_body = body.casefold()
+                    saved_m = actual_saved_re.match(body)
+                    if saved_m:
+                        saved_rel = saved_m.group(1).casefold()
+                        rep_n = int(saved_m.group(2))
+                        act_n = int(saved_m.group(3))
+                        if rep_n > 0 and act_n < max(0, rep_n - 10):
+                            block_partial_rels.add(saved_rel)
+                            block_notes.append(body)
                     if any(token in lower_body for token in log_interesting):
                         pending.append(body)
                     if any(token in lower_body for token in log_block_note_tokens):
-                        block_notes.append(body)
+                        if body not in block_notes:
+                            block_notes.append(body)
                 else:
                     active_section = None
+
+            if pending or block_notes:
+                fallback_ts = last_seen_ts_text or _follow_list_saved_at(log_path) or ""
+                if fallback_ts:
+                    _flush_log_block(fallback_ts)
 
     # Sort merged multi-target / multi-source events globally newest-first before filtering and pagination
     indexed_events = list(enumerate(events))
@@ -21212,17 +21337,22 @@ def _harvest_partial_follow_timeline(
         after_count = len(after_keys)
         new_handles = sorted(after_keys - before_keys)
         added = max(0, after_count - before_count)
+        label = kind or relation
+        unique_fetched = len(set(str(u) for u in usernames))
         if added > 0:
-            label = kind or relation
             preview_names = ", ".join(new_handles[:15])
             suffix = f" (+{len(new_handles) - 15} more)" if len(new_handles) > 15 else ""
-            msg = f"Timeline harvested {added} newly discovered {label} handle(s) from incomplete scan ({after_count} tracked): {preview_names}{suffix}"
+            msg = f"Timeline harvested {added} newly discovered {label} handle(s) from incomplete scan ({unique_fetched} of {reported_count}, {after_count} tracked): {preview_names}{suffix}"
             print(f"* {msg}")
-            log_activity(msg, user=user or target_user, level='system')
+            log_activity(msg, user=user or target_user, level='update')
             try:
                 check_watchlist_follow_changes(target_user, relation, added=new_handles, removed=[])
             except Exception as wl_err:
                 debug_print("Watchlist partial follow check", user=target_user, error=sanitize_dashboard_error_text(wl_err))
+        else:
+            msg = f"{label.capitalize()} comparison (incomplete scan: {unique_fetched} of {reported_count}): 0 newly discovered ({after_count} tracked)"
+            print(f"* {msg}")
+            log_activity(msg, user=user or target_user, level='system')
         try:
             check_watchlist_absent_removals(target_user, relation, after_timeline)
         except Exception as wl_abs_err:
