@@ -578,6 +578,103 @@ class TestDashboardHydrationAndFollowChanges:
         assert im_module.WEB_DASHBOARD_RECHECK_SCOPES["alice"] == "followings_only"
         assert im_module.WEB_DASHBOARD_AUTO_START is False
 
+    # Reappearing after an unconfirmed partial REST omission must NOT increment refollow_count or record re_added
+    def test_partial_omission_reappearance_does_not_count_as_refollow(self, im_module, tmp_path):
+        tl_path = str(tmp_path / "instagram_alice_follow_timeline.json")
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followers", ["bob", "carol"], reported_count=2, timestamp_iso="2026-12-10T10:00:00+00:00"
+        )
+        # Truncated partial scan omits bob (reported_count=500 -> partial=True)
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followers", ["carol"], reported_count=500, timestamp_iso="2026-12-11T10:00:00+00:00"
+        )
+        # Complete scan includes bob again — must restore active without a false re-follow
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followers", ["bob", "carol"], reported_count=2, timestamp_iso="2026-12-12T10:00:00+00:00"
+        )
+        bob = json.loads(Path(tl_path).read_text(encoding="utf-8"))["followers"]["bob"]
+        assert bob["status"] == "active"
+        assert bob["refollow_count"] == 0
+        assert bob["removed_count"] == 0
+        assert [ev["type"] for ev in bob["events"]] == ["first_seen"]
+
+    # Trends endpoint resolves OUTPUT_DIR/logs/ and OUTPUT_DIR/<user>/logs/ and parses 12-hour AM/PM timestamps
+    def test_target_trends_resolves_output_dir_logs_and_12h_timestamps(self, im_module, monkeypatch, tmp_path):
+        # Single-target layout: OUTPUT_DIR/logs/instagram_monitor.log
+        client = _client(im_module, monkeypatch, tmp_path, targets=["alice"])
+        single_log = tmp_path / "logs" / "instagram_monitor.log"
+        single_log.parent.mkdir(parents=True, exist_ok=True)
+        single_log.write_text(
+            "Timestamp: Sun 13 Dec 2026, 09:30:00 AM\n"
+            "Followers: 50\n"
+            "Followings: 80\n"
+            "Timestamp: Sun 13 Dec 2026, 08:15:00 PM\n"
+            "* Followers number changed for user alice from 50 to 54 (+4)\n",
+            encoding="utf-8",
+        )
+        resp = client.get("/api/trends/alice")
+        assert resp.status_code == 200
+        tr = resp.get_json()["trends"]
+        assert len(tr["points"]) == 2
+        assert tr["summary"]["followers_net"] == 4
+
+        # Multi-target layout: OUTPUT_DIR/<user>/logs/instagram_monitor.log
+        client_multi = _client(im_module, monkeypatch, tmp_path, targets=["alice", "bob"])
+        bob_log = tmp_path / "bob" / "logs" / "instagram_monitor.log"
+        bob_log.parent.mkdir(parents=True, exist_ok=True)
+        bob_log.write_text(
+            "Timestamp: Mon 14 Dec 2026, 11:00:00 AM\n"
+            "Followers: 300\n"
+            "Followings: 120\n"
+            "Timestamp: Tue 15 Dec 2026, 01:05:00 PM\n"
+            "* Followings number changed by user bob from 120 to 117 (-3)\n",
+            encoding="utf-8",
+        )
+        resp_bob = client_multi.get("/api/trends/bob")
+        assert resp_bob.status_code == 200
+        tr_bob = resp_bob.get_json()["trends"]
+        assert len(tr_bob["points"]) == 2
+        assert tr_bob["summary"]["followings_net"] == -3
+
+    # Multi-target Saved History sorts merged events globally by timestamp before applying pagination
+    def test_persisted_history_sorts_multi_target_events_globally_before_pagination(self, im_module, monkeypatch, tmp_path):
+        client = _client(im_module, monkeypatch, tmp_path, targets=["alice", "bob"])
+        alice_log = tmp_path / "alice" / "logs" / "instagram_monitor.log"
+        bob_log = tmp_path / "bob" / "logs" / "instagram_monitor.log"
+        alice_log.parent.mkdir(parents=True, exist_ok=True)
+        bob_log.parent.mkdir(parents=True, exist_ok=True)
+
+        alice_log.write_text(
+            "* Followers number changed for user alice from 10 to 11 (+1)\n"
+            "Timestamp: Sun 13 Dec 2026, 10:00:00\n"
+            "---\n"
+            "* Followers number changed for user alice from 11 to 12 (+1)\n"
+            "Timestamp: Tue 15 Dec 2026, 10:00:00\n",
+            encoding="utf-8",
+        )
+        bob_log.write_text(
+            "* Followers number changed for user bob from 20 to 21 (+1)\n"
+            "Timestamp: Mon 14 Dec 2026, 10:00:00\n"
+            "---\n"
+            "* Followers number changed for user bob from 21 to 22 (+1)\n"
+            "Timestamp: Wed 16 Dec 2026, 10:00:00\n",
+            encoding="utf-8",
+        )
+
+        page1 = client.get("/api/history?limit=2&offset=0").get_json()["history"]
+        assert page1["total"] == 4
+        assert [it["target"] for it in page1["items"]] == ["bob", "alice"]
+        assert [it["timestamp"] for it in page1["items"]] == [
+            "Wed 16 Dec 2026, 10:00:00",
+            "Tue 15 Dec 2026, 10:00:00",
+        ]
+        page2 = client.get("/api/history?limit=2&offset=2").get_json()["history"]
+        assert [it["target"] for it in page2["items"]] == ["bob", "alice"]
+        assert [it["timestamp"] for it in page2["items"]] == [
+            "Mon 14 Dec 2026, 10:00:00",
+            "Sun 13 Dec 2026, 10:00:00",
+        ]
+
     # Unified timeline endpoint merges events across all targets, tags the source target, and reports cross-target overlap
     def test_unified_follow_timeline_includes_source_target_and_cross_target_overlap(self, im_module, monkeypatch, tmp_path):
         client = _client(im_module, monkeypatch, tmp_path, targets=["alice", "bob"])

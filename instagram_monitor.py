@@ -20645,7 +20645,7 @@ def _target_history_files(user: str, is_multi: bool = False) -> Tuple[List[str],
     return list(dict.fromkeys(csv_candidates)), list(dict.fromkeys(log_candidates))
 
 
-# Parses a local log timestamp string (e.g. 'Wed 16 Dec 2026, 12:12:36') into a UTC epoch float
+# Parses a local log or CSV timestamp string (e.g. 'Wed 16 Dec 2026, 12:12:36' or 12h AM/PM) into a UTC epoch float
 def _parse_log_timestamp_epoch(ts_text: str) -> Optional[float]:
     cleaned = (ts_text or "").strip()
     if not cleaned:
@@ -20653,15 +20653,24 @@ def _parse_log_timestamp_epoch(ts_text: str) -> Optional[float]:
     for fmt in (
         "%a %d %b %Y, %H:%M:%S",
         "%a %d %b %Y, %I:%M:%S %p",
+        "%d %b %Y, %H:%M:%S",
+        "%d %b %Y, %I:%M:%S %p",
         "%a %d %b %y  %H:%M",
         "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %I:%M:%S %p",
     ):
         try:
             dt = datetime.strptime(cleaned, fmt)
             return dt.astimezone(timezone.utc).timestamp()
         except ValueError:
             continue
-    return None
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.astimezone(timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
 
 
 # Indexes a target's follow timeline events into (epoch, type, partial, handle) tuples per relation for fast history lookup
@@ -20907,8 +20916,16 @@ def get_persisted_history(
                 else:
                     active_section = None
 
-    # Reverse chronological order (newest appended lines first)
-    events.reverse()
+    # Sort merged multi-target / multi-source events globally newest-first before filtering and pagination
+    indexed_events = list(enumerate(events))
+    indexed_events.sort(
+        key=lambda pair: (
+            _parse_log_timestamp_epoch(pair[1].get("timestamp", "")) or float("-inf"),
+            pair[0],
+        ),
+        reverse=True,
+    )
+    events = [ev for _idx, ev in indexed_events]
     if event_type != "all":
         events = [e for e in events if e["category"] == event_type]
     if query:
@@ -21045,17 +21062,36 @@ def record_follow_timeline_snapshot(
                 }
             else:
                 was_removed = entry.get("status") == "removed"
+                events = entry.get("events") if isinstance(entry.get("events"), list) else []
+                prev_removed_confirmed = bool(
+                    was_removed
+                    and events
+                    and isinstance(events[-1], dict)
+                    and events[-1].get("type") == "removed"
+                    and not events[-1].get("partial", False)
+                )
                 entry["last_seen"] = ts
                 entry["seen_count"] = int(entry.get("seen_count", 0)) + 1
                 entry["missed_streak"] = 0
                 entry["status"] = "active"
-                if was_removed:
+                if prev_removed_confirmed:
                     entry["refollow_count"] = int(entry.get("refollow_count", 0)) + 1
                     entry["last_event"] = "re_added"
                     entry["last_event_ts"] = ts
-                    events = entry.get("events") if isinstance(entry.get("events"), list) else []
                     events.append({"type": "re_added", "ts": ts, "partial": is_partial})
                     entry["events"] = events[-FOLLOW_TIMELINE_MAX_EVENTS_PER_HANDLE:]
+                elif was_removed:
+                    # Prior removal was only an unconfirmed partial REST omission; restore active cleanly without false re-follow
+                    if events and isinstance(events[-1], dict) and events[-1].get("type") == "removed" and events[-1].get("partial", False):
+                        events.pop()
+                        entry["removed_count"] = max(0, int(entry.get("removed_count", 0)) - 1)
+                    if events and isinstance(events[-1], dict):
+                        entry["last_event"] = str(events[-1].get("type") or "first_seen")
+                        entry["last_event_ts"] = str(events[-1].get("ts") or entry.get("first_seen") or ts)
+                    else:
+                        entry["last_event"] = "first_seen"
+                        entry["last_event_ts"] = str(entry.get("first_seen") or ts)
+                    entry["events"] = events
 
         if not is_initial and not additive_only:
             for handle, entry in bucket.items():
@@ -22008,7 +22044,14 @@ def build_target_trends(
 
     def _parse_log_ts(raw: str) -> Optional[Tuple[str, str]]:
         cleaned = raw.strip()
-        for fmt in ("%a %d %b %Y, %H:%M:%S", "%d %b %Y, %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        for fmt in (
+            "%a %d %b %Y, %H:%M:%S",
+            "%a %d %b %Y, %I:%M:%S %p",
+            "%d %b %Y, %H:%M:%S",
+            "%d %b %Y, %I:%M:%S %p",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %I:%M:%S %p",
+        ):
             try:
                 dt = datetime.strptime(cleaned, fmt)
                 return dt.isoformat(timespec="seconds"), dt.strftime("%d %b %H:%M")
@@ -22016,12 +22059,17 @@ def build_target_trends(
                 continue
         return None
 
-    # Candidate log paths (flat OUTPUT_DIR and multi-target folder)
+    # Resolve log paths using the monitor's configured layout (OUTPUT_DIR/logs/, OUTPUT_DIR/<user>/logs/, plus flat fallbacks)
+    _csv_paths, configured_logs = _target_history_files(user, is_multi=is_multi)
     base_dir = OUTPUT_DIR if OUTPUT_DIR else "."
-    log_candidates = [
+    log_candidates = list(configured_logs) + [
         os.path.join(base_dir, f"instagram_monitor_{user}.log"),
         os.path.join(base_dir, user, f"instagram_monitor_{user}.log"),
+        os.path.join(base_dir, "logs", f"instagram_monitor_{user}.log"),
+        os.path.join(base_dir, user, "logs", f"instagram_monitor_{user}.log"),
     ]
+    if not is_multi and INSTA_LOGFILE:
+        log_candidates.insert(0, INSTA_LOGFILE)
     seen_logs: set[str] = set()
     for log_path in log_candidates:
         abs_p = os.path.abspath(log_path)
