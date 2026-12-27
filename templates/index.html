@@ -1165,6 +1165,81 @@
             color: var(--text-muted);
         }
 
+        .watchlist-rel-group {
+            display: inline-flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 6px;
+            padding: 4px 8px 4px 5px;
+            border-radius: 999px;
+            background: var(--bg-card-elevated);
+            border: 1px solid var(--border-subtle);
+            cursor: pointer;
+            transition: border-color 0.15s ease, transform 0.15s ease, background 0.15s ease;
+        }
+
+        .watchlist-rel-group:hover {
+            border-color: var(--accent-primary);
+            transform: translateY(-1px);
+        }
+
+        .watchlist-rel-target {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding-right: 4px;
+            border-right: 1px solid var(--border-subtle);
+        }
+
+        .watchlist-rel-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+            line-height: 1.3;
+        }
+
+        .watchlist-rel-pill-mutual {
+            background: rgba(16, 185, 129, 0.14);
+            color: #10b981;
+            border: 1px solid rgba(16, 185, 129, 0.32);
+        }
+
+        .watchlist-rel-pill-follows {
+            background: rgba(16, 185, 129, 0.14);
+            color: #10b981;
+            border: 1px solid rgba(16, 185, 129, 0.28);
+        }
+
+        .watchlist-rel-pill-following {
+            background: rgba(59, 130, 246, 0.15);
+            color: #60a5fa;
+            border: 1px solid rgba(59, 130, 246, 0.32);
+        }
+
+        .watchlist-rel-pill-removed {
+            background: rgba(239, 68, 68, 0.14);
+            color: #f87171;
+            border: 1px solid rgba(239, 68, 68, 0.34);
+        }
+
+        .watchlist-rel-pill-blocked {
+            background: rgba(239, 68, 68, 0.18);
+            color: #fb7185;
+            border: 1px solid rgba(244, 63, 94, 0.45);
+        }
+
+        .watchlist-rel-date {
+            font-size: 10px;
+            font-weight: 500;
+            opacity: 0.85;
+            padding-left: 4px;
+            border-left: 1px solid currentColor;
+        }
+
         .follow-change-card {
             display: flex;
             align-items: center;
@@ -4207,17 +4282,22 @@
         };
 
         // Renders a local same-origin avatar image or a fallback monogram circle for any handle
-        function renderHandleAvatar(handle, avatarUrl, size = 28) {
+        function renderHandleAvatar(handle, avatarUrl, size = 28, clickable = true) {
             const safeLocal = sameOriginUrl(avatarUrl);
             const letter = escapeHtml((handle || '?').charAt(0).toUpperCase());
-            const fs = Math.max(11, Math.round(size * 0.42));
+            const fs = Math.max(10, Math.round(size * 0.42));
+            const titleAttr = `title="@${escapeHtml(handle || '')}"`;
             if (safeLocal) {
-                return `<img class="mini-avatar" src="${escapeHtml(safeLocal)}" alt="@${escapeHtml(handle || '')}" loading="lazy"
-                    style="width: ${size}px; height: ${size}px; cursor: pointer;"
+                if (!clickable) {
+                    return `<img class="mini-avatar" src="${escapeHtml(safeLocal)}" alt="@${escapeHtml(handle || '')}" ${titleAttr} loading="lazy"
+                        style="width: ${size}px; height: ${size}px; flex-shrink: 0;">`;
+                }
+                return `<img class="mini-avatar" src="${escapeHtml(safeLocal)}" alt="@${escapeHtml(handle || '')}" ${titleAttr} loading="lazy"
+                    style="width: ${size}px; height: ${size}px; cursor: pointer; flex-shrink: 0;"
                     data-media-url="${escapeHtml(safeLocal)}" data-media-label="@${escapeHtml(handle || '')}"
                     onclick="openImageLightbox(this.dataset.mediaUrl, this.dataset.mediaLabel)">`;
             }
-            return `<span class="mini-avatar" style="width: ${size}px; height: ${size}px; font-size: ${fs}px;">${letter}</span>`;
+            return `<span class="mini-avatar" ${titleAttr} style="width: ${size}px; height: ${size}px; font-size: ${fs}px; flex-shrink: 0;">${letter}</span>`;
         }
 
         // Fetches and renders the interactive searchable offline follow analysis for a target
@@ -5152,6 +5232,99 @@
             }
         }
 
+        // Formats a compact localized date/time string for Watchlist relationship chips
+        function formatShortWatchDate(iso) {
+            if (!iso) return '';
+            const d = new Date(iso);
+            if (Number.isNaN(d.getTime())) return String(iso);
+            return d.toLocaleString(undefined, {
+                day: '2-digit',
+                month: '2-digit',
+                year: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+            });
+        }
+
+        // Renders a visual target-anchored Watchlist relationship pill with avatar, status and dates
+        function renderWatchlistMatchGroup(w, m, showTargetLabel) {
+            const targetAvatar = renderHandleAvatar(m.target, m.target_avatar_url, 22, false);
+            const targetLabelHtml = showTargetLabel
+                ? `<span style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">@${escapeHtml(m.target)}</span>`
+                : '';
+
+            const followerActive = Boolean(m.follows_target && !m.follower_removed);
+            const followingActive = Boolean(m.followed_by_target && !m.following_removed);
+            const followerRemoved = Boolean(m.follower_removed || (!m.follows_target && m.follower_status === 'removed'));
+            const followingRemoved = Boolean(m.following_removed || (!m.followed_by_target && m.following_status === 'removed'));
+            const bothRemoved = Boolean(m.both_removed || (followerRemoved && followingRemoved));
+
+            const pills = [];
+            const tipParts = [`@${m.target} ↔ @${w.display_name} (click for full timeline)`];
+
+            if (bothRemoved) {
+                const remDates = [m.follower_removed_at, m.following_removed_at].filter(Boolean).sort();
+                const seenDates = [m.follower_last_seen, m.following_last_seen].filter(Boolean).sort();
+                const bestDate = remDates.length ? remDates[remDates.length - 1] : (seenDates.length ? seenDates[seenDates.length - 1] : '');
+                const datePrefix = remDates.length ? '' : 'Last seen ';
+                const shortDt = formatShortWatchDate(bestDate);
+                const dateHtml = shortDt ? `<span class="watchlist-rel-date">${escapeHtml(datePrefix + shortDt)}</span>` : '';
+                pills.push(`<span class="watchlist-rel-pill watchlist-rel-pill-blocked">🚫 Both removed (or blocked)${dateHtml}</span>`);
+                if (m.follower_removed_at || m.follower_last_seen) {
+                    tipParts.push(`Follower side: ${m.follower_removed_at ? 'removed ' + formatChangeTimestamp(m.follower_removed_at) : 'last seen ' + formatChangeTimestamp(m.follower_last_seen)}`);
+                }
+                if (m.following_removed_at || m.following_last_seen) {
+                    tipParts.push(`Following side: ${m.following_removed_at ? 'removed ' + formatChangeTimestamp(m.following_removed_at) : 'last seen ' + formatChangeTimestamp(m.following_last_seen)}`);
+                }
+            } else if (followerActive && followingActive) {
+                const sinceDates = [m.follower_first_seen, m.following_first_seen].filter(Boolean).sort();
+                const shortDt = formatShortWatchDate(sinceDates[0] || '');
+                const dateHtml = shortDt ? `<span class="watchlist-rel-date">since ${escapeHtml(shortDt)}</span>` : '';
+                pills.push(`<span class="watchlist-rel-pill watchlist-rel-pill-mutual">⇄ Mutual${dateHtml}</span>`);
+                if (m.follower_first_seen) tipParts.push(`Follows target since: ${formatChangeTimestamp(m.follower_first_seen)}`);
+                if (m.following_first_seen) tipParts.push(`Followed by target since: ${formatChangeTimestamp(m.following_first_seen)}`);
+            } else {
+                if (followerActive) {
+                    const shortDt = formatShortWatchDate(m.follower_first_seen);
+                    const dateHtml = shortDt ? `<span class="watchlist-rel-date">since ${escapeHtml(shortDt)}</span>` : '';
+                    pills.push(`<span class="watchlist-rel-pill watchlist-rel-pill-follows">✓ Follows${dateHtml}</span>`);
+                    if (m.follower_first_seen) tipParts.push(`Follows target since: ${formatChangeTimestamp(m.follower_first_seen)}`);
+                } else if (followerRemoved) {
+                    const dtVal = m.follower_removed_at || m.follower_last_seen;
+                    const prefix = m.follower_removed_at ? '' : 'last seen ';
+                    const shortDt = formatShortWatchDate(dtVal);
+                    const dateHtml = shortDt ? `<span class="watchlist-rel-date">${escapeHtml(prefix + shortDt)}</span>` : '';
+                    pills.push(`<span class="watchlist-rel-pill watchlist-rel-pill-removed">✕ Unfollowed${dateHtml}</span>`);
+                    if (dtVal) tipParts.push(`Unfollowed target (${prefix}${formatChangeTimestamp(dtVal)})`);
+                }
+
+                if (followingActive) {
+                    const shortDt = formatShortWatchDate(m.following_first_seen);
+                    const dateHtml = shortDt ? `<span class="watchlist-rel-date">since ${escapeHtml(shortDt)}</span>` : '';
+                    pills.push(`<span class="watchlist-rel-pill watchlist-rel-pill-following">✓ Followed by${dateHtml}</span>`);
+                    if (m.following_first_seen) tipParts.push(`Followed by target since: ${formatChangeTimestamp(m.following_first_seen)}`);
+                } else if (followingRemoved) {
+                    const dtVal = m.following_removed_at || m.following_last_seen;
+                    const prefix = m.following_removed_at ? '' : 'last seen ';
+                    const shortDt = formatShortWatchDate(dtVal);
+                    const dateHtml = shortDt ? `<span class="watchlist-rel-date">${escapeHtml(prefix + shortDt)}</span>` : '';
+                    pills.push(`<span class="watchlist-rel-pill watchlist-rel-pill-removed">✕ Target unfollowed${dateHtml}</span>`);
+                    if (dtVal) tipParts.push(`Target unfollowed (${prefix}${formatChangeTimestamp(dtVal)})`);
+                }
+            }
+
+            if (!pills.length) return '';
+            const rawTarget = m.raw_target || m.target;
+            return `<span class="watchlist-rel-group" role="button" tabindex="0"
+                title="${escapeHtml(tipParts.join('\n'))}"
+                data-target="${escapeHtml(rawTarget)}" data-handle="${escapeHtml(w.username)}"
+                onclick="showHandleLifecycle(this.dataset.target, this.dataset.handle)"
+                onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();showHandleLifecycle(this.dataset.target, this.dataset.handle);}">
+                <span class="watchlist-rel-target">${targetAvatar}${targetLabelHtml}</span>
+                ${pills.join('')}
+            </span>`;
+        }
+
         // Loads watched profiles, live cross-target presence and hits from /api/watchlist
         async function loadWatchlist() {
             const profilesBox = document.getElementById('watchlist-profiles-container');
@@ -5173,23 +5346,26 @@
                 if (hitsCountEl) hitsCountEl.textContent = String(hits.length);
                 updateWatchlistHitsBadge(hits.length);
 
+                const multiTargetMode = Object.keys(targets || {}).length > 1;
+
                 if (watched.length === 0) {
                     profilesBox.innerHTML = '<div class="empty-state"><div class="empty-state-icon">🎯</div><p>No watched profiles yet. Add any @username above.</p></div>';
                 } else {
                     profilesBox.innerHTML = `<div class="table-wrap"><table class="table">
-                        <thead><tr><th>Watched Profile</th><th>Note</th><th>Scope</th><th>Current Relationship</th><th>Action</th></tr></thead>
+                        <thead><tr><th>Watched Profile</th><th>Note</th><th>Scope</th><th>Current Relationship &amp; Dates</th><th>Action</th></tr></thead>
                         <tbody>${watched.map(w => {
                             const scopeLabel = (w.targets && w.targets.length) ? w.targets.map(t => '@' + escapeHtml(t)).join(', ') : 'All targets';
-                            const matchBadges = (w.matches || []).length
-                                ? w.matches.map(m => {
-                                    const chips = [];
-                                    if (m.follows_target) chips.push(`<span class="badge badge-success">Follows @${escapeHtml(m.target)}</span>`);
-                                    if (m.followed_by_target) chips.push(`<span class="badge badge-info">Followed by @${escapeHtml(m.target)}</span>`);
-                                    if (!m.follows_target && m.follower_status === 'removed') chips.push(`<span class="badge badge-error">Unfollowed @${escapeHtml(m.target)}</span>`);
-                                    if (!m.followed_by_target && m.following_status === 'removed') chips.push(`<span class="badge badge-error">@${escapeHtml(m.target)} unfollowed</span>`);
-                                    return chips.join(' ');
-                                }).join(' ')
+                            const matches = Array.isArray(w.matches) ? w.matches : [];
+                            const showTargetLabel = multiTargetMode || matches.length > 1;
+                            const matchBadges = matches.length
+                                ? matches.map(m => renderWatchlistMatchGroup(w, m, showTargetLabel)).filter(Boolean).join(' ')
                                 : '<span style="font-size: 12px; color: var(--text-muted);">No current match in saved lists</span>';
+                            const firstMatch = matches[0];
+                            const lifecycleBtn = firstMatch
+                                ? `<button type="button" class="btn btn-secondary btn-sm" title="View full date history"
+                                        data-target="${escapeHtml(firstMatch.raw_target || firstMatch.target)}" data-handle="${escapeHtml(w.username)}"
+                                        onclick="showHandleLifecycle(this.dataset.target, this.dataset.handle)">📅</button>`
+                                : '';
                             return `
                                 <tr>
                                     <td>
@@ -5200,8 +5376,13 @@
                                     </td>
                                     <td>${escapeHtml(w.note || '-')}</td>
                                     <td style="font-size: 12px; color: var(--text-secondary);">${scopeLabel}</td>
-                                    <td><div style="display: flex; flex-wrap: wrap; gap: 6px;">${matchBadges}</div></td>
-                                    <td><button type="button" class="btn btn-danger btn-sm" data-watch="${escapeHtml(w.username)}" onclick="removeWatchlistProfile(this.dataset.watch)">🗑️</button></td>
+                                    <td><div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">${matchBadges || '<span style="font-size: 12px; color: var(--text-muted);">No current match in saved lists</span>'}</div></td>
+                                    <td>
+                                        <div style="display: flex; gap: 6px; align-items: center;">
+                                            ${lifecycleBtn}
+                                            <button type="button" class="btn btn-danger btn-sm" data-watch="${escapeHtml(w.username)}" onclick="removeWatchlistProfile(this.dataset.watch)">🗑️</button>
+                                        </div>
+                                    </td>
                                 </tr>`;
                         }).join('')}</tbody></table></div>`;
                 }
@@ -5214,13 +5395,20 @@
                         const tsDisplay = dt && !Number.isNaN(dt.getTime()) ? dt.toLocaleString() : (h.ts || '-');
                         const safeHitUrl = safeUrl(h.url);
                         const linkHtml = safeHitUrl ? ` <a href="${escapeHtml(safeHitUrl)}" target="_blank" rel="noopener noreferrer" class="badge badge-info" style="text-decoration: none; margin-left: 6px;">Open ↗</a>` : '';
+                        const avatarsHtml = (h.target || h.watched)
+                            ? `<span style="display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; vertical-align: middle;">
+                                ${h.target ? renderHandleAvatar(h.target, h.target_avatar_url, 20, false) : ''}
+                                ${h.target && h.watched ? '<span style="font-size: 10px; color: var(--text-muted);">↔</span>' : ''}
+                                ${h.watched ? renderHandleAvatar(h.watched, h.watched_avatar_url, 20, false) : ''}
+                            </span>`
+                            : '';
                         return `
                             <div class="activity-item log-update">
                                 <div class="activity-time">
                                     <span>${escapeHtml(tsDisplay)}</span>
                                     <span class="badge badge-error">🎯 ${escapeHtml((h.event || 'alert').replace(/_/g, ' '))}</span>
                                 </div>
-                                <div class="activity-message">${escapeHtml(h.summary || '')}${linkHtml}</div>
+                                <div class="activity-message">${avatarsHtml}${escapeHtml(h.summary || '')}${linkHtml}</div>
                             </div>`;
                     }).join('');
                 }

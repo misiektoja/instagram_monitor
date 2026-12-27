@@ -220,6 +220,149 @@ class TestWatchlistAndAlerts:
         assert clear_resp.status_code == 200
         assert client.get("/api/watchlist").get_json()["watchlist"]["hits_count"] == 0
 
+    # Watchlist payload exposes dates, target avatar URL and combined both_removed flag for mutual unfollow or block
+    def test_watchlist_payload_exposes_dates_target_avatar_and_both_removed(self, im_module, monkeypatch, tmp_path):
+        client = _client(im_module, monkeypatch, tmp_path, targets=["alice"])
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_MEDIA_FILES", {})
+
+        # Save a cached target avatar so target_avatar_url resolves to an opaque /media/<token> URL
+        avatar_dir = tmp_path / "avatars"
+        avatar_dir.mkdir(parents=True, exist_ok=True)
+        (avatar_dir / "instagram_alice_avatar.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+
+        f_path, g_path = im_module.get_follow_list_paths("alice")
+        Path(f_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(f_path).write_text(json.dumps([1, ["carol"]]), encoding="utf-8")
+        Path(g_path).write_text(json.dumps([1, ["carol"]]), encoding="utf-8")
+
+        tl_path = im_module._follow_timeline_path("alice")
+        # Initial snapshot with bob present on both sides
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followers", ["bob", "carol"], reported_count=2, timestamp_iso="2026-12-10T10:00:00+00:00"
+        )
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followings", ["bob", "carol"], reported_count=2, timestamp_iso="2026-12-10T10:00:00+00:00"
+        )
+        # Complete snapshot removing bob from both sides (mutual unfollow or block)
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followers", ["carol"], reported_count=1, timestamp_iso="2026-12-18T06:21:00+00:00"
+        )
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followings", ["carol"], reported_count=1, timestamp_iso="2026-12-18T06:25:00+00:00"
+        )
+
+        im_module.add_watchlist_entry("bob", note="Check dates")
+        wl = client.get("/api/watchlist").get_json()["watchlist"]
+        match = wl["watched"][0]["matches"][0]
+        assert match["target"] == "alice"
+        assert match["target_avatar_url"] and match["target_avatar_url"].startswith("/media/")
+        assert match["follower_first_seen"] == "2026-12-10T10:00:00+00:00"
+        assert match["follower_last_seen"] == "2026-12-10T10:00:00+00:00"
+        assert match["follower_removed_at"] == "2026-12-18T06:21:00+00:00"
+        assert match["following_removed_at"] == "2026-12-18T06:25:00+00:00"
+        assert match["follower_removed"] is True
+        assert match["following_removed"] is True
+        assert match["both_removed"] is True
+
+    # Partial REST harvests fire watchlist alerts for newly discovered handles and deduplicated 5x-absent removals
+    def test_partial_rest_harvest_fires_watchlist_alerts_and_absent_removals_once(self, im_module, monkeypatch, tmp_path):
+        client = _client(im_module, monkeypatch, tmp_path, targets=["alice"])
+        monkeypatch.setattr(im_module, "send_notification_channels", lambda *args, **kwargs: (True, True))
+
+        im_module.add_watchlist_entry("new_vip")
+        im_module.add_watchlist_entry("vanished_vip")
+
+        _, g_path = im_module.get_follow_list_paths("alice")
+        baseline_file = Path(g_path)
+        baseline_file.parent.mkdir(parents=True, exist_ok=True)
+        baseline_file.write_text(json.dumps([10, ["vanished_vip", "steady1", "steady2", "steady3", "steady4", "steady5"]]), encoding="utf-8")
+        # Backdate the baseline file so the 5 simulated subsequent scans are strictly newer than vanished_vip's last_seen
+        __import__("os").utime(baseline_file, (1765360800, 1765360800))  # 2025-12-10T10:00:00Z
+
+        # Harvest discovers new_vip on a partial REST scan -> fires started_following alert
+        added = im_module._harvest_partial_follow_timeline(
+            str(baseline_file), 10, ["steady1", "steady2", "steady3", "steady4", "steady5", "new_vip"], user="alice", kind="followings"
+        )
+        assert added == 1
+
+        # Simulate 5 subsequent substantial partial scans where vanished_vip is absent
+        tl_path = Path(im_module._follow_timeline_path("alice"))
+        for day in range(11, 16):
+            im_module.record_follow_timeline_snapshot(
+                str(tl_path),
+                "followings",
+                ["steady1", "steady2", "steady3", "steady4", "steady5", "new_vip"],
+                reported_count=10,
+                timestamp_iso=f"2025-12-{day:02d}T10:00:00+00:00",
+                additive_only=True,
+            )
+
+        tl_data = im_module._read_follow_timeline_file(str(tl_path))
+        # First call records one absent-removal hit; second call deduplicates and emits zero extra hits
+        hits_first = im_module.check_watchlist_absent_removals("alice", "followings", tl_data)
+        hits_second = im_module.check_watchlist_absent_removals("alice", "followings", tl_data)
+        assert len(hits_first) == 1
+        assert hits_first[0]["watched"] == "vanished_vip"
+        assert hits_first[0]["event"] == "stopped_following"
+        assert hits_second == []
+
+        wl = client.get("/api/watchlist").get_json()["watchlist"]
+        events = {(h["watched"], h["event"]) for h in wl["hits"]}
+        assert ("new_vip", "started_following") in events
+        assert ("vanished_vip", "stopped_following") in events
+        vanished_entry = next(w for w in wl["watched"] if w["username"] == "vanished_vip")
+        assert vanished_entry["matches"][0]["following_removed"] is True
+        assert vanished_entry["matches"][0]["following_absent_scans"] >= 5
+
+    # Both-sides 5x absence sets both_removed even on partial REST baselines and masks handles under PRIVACY_SUBSTITUTIONS
+    def test_watchlist_both_absent_and_privacy_masking(self, im_module, monkeypatch, tmp_path):
+        client = _client(im_module, monkeypatch, tmp_path, targets=["secret_target"])
+        monkeypatch.setattr(im_module, "PRIVACY_SUBSTITUTIONS", [("secret_target", "masked_target"), ("secret_vip", "masked_vip")])
+
+        f_path, g_path = im_module.get_follow_list_paths("secret_target")
+        Path(f_path).parent.mkdir(parents=True, exist_ok=True)
+        # Saved baselines still contain secret_vip (as happens when shrinking partial REST scans are rejected)
+        Path(f_path).write_text(json.dumps([10, ["secret_vip", "s1", "s2", "s3", "s4", "s5"]]), encoding="utf-8")
+        Path(g_path).write_text(json.dumps([10, ["secret_vip", "s1", "s2", "s3", "s4", "s5"]]), encoding="utf-8")
+
+        tl_path = im_module._follow_timeline_path("secret_target")
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followers", ["secret_vip", "s1", "s2", "s3", "s4", "s5"], reported_count=10, timestamp_iso="2025-12-10T10:00:00+00:00"
+        )
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followings", ["secret_vip", "s1", "s2", "s3", "s4", "s5"], reported_count=10, timestamp_iso="2025-12-10T10:00:00+00:00"
+        )
+        for day in range(11, 16):
+            im_module.record_follow_timeline_snapshot(
+                tl_path, "followers", ["s1", "s2", "s3", "s4", "s5"], reported_count=10, timestamp_iso=f"2025-12-{day:02d}T10:00:00+00:00", additive_only=True
+            )
+            im_module.record_follow_timeline_snapshot(
+                tl_path, "followings", ["s1", "s2", "s3", "s4", "s5"], reported_count=10, timestamp_iso=f"2025-12-{day:02d}T10:00:00+00:00", additive_only=True
+            )
+
+        im_module.add_watchlist_entry("secret_vip", note="About secret_target")
+        wl = client.get("/api/watchlist").get_json()["watchlist"]
+        entry = wl["watched"][0]
+        assert entry["display_name"] == "masked_vip"
+        assert entry["note"] == "About masked_target"
+        match = entry["matches"][0]
+        assert match["target"] == "masked_target"
+        assert match["raw_target"] == "masked_target"
+        assert match["follower_removed"] is True
+        assert match["following_removed"] is True
+        assert match["both_removed"] is True
+        assert match["follower_absent_scans"] == 5
+        assert match["following_absent_scans"] == 5
+
+    # Dashboard template includes the visual Watchlist avatar chips, dates and combined blocked/unfollowed indicator
+    def test_watchlist_dashboard_template_contains_visual_relationship_helpers(self, im_module, monkeypatch, tmp_path):
+        client = _client(im_module, monkeypatch, tmp_path, targets=["alice"])
+        html = client.get("/").get_data(as_text=True)
+        assert "renderWatchlistMatchGroup" in html
+        assert "formatShortWatchDate" in html
+        assert "Both removed (or blocked)" in html
+        assert "Current Relationship &amp; Dates" in html
+
 
 class TestFollowerAvatarCache:
     # Saves the first seen avatar once, skips existing files and rejects unsafe URLs or handles

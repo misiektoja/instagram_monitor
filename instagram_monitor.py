@@ -21219,6 +21219,14 @@ def _harvest_partial_follow_timeline(
             msg = f"Timeline harvested {added} newly discovered {label} handle(s) from incomplete scan ({after_count} tracked): {preview_names}{suffix}"
             print(f"* {msg}")
             log_activity(msg, user=user or target_user, level='system')
+            try:
+                check_watchlist_follow_changes(target_user, relation, added=new_handles, removed=[])
+            except Exception as wl_err:
+                debug_print("Watchlist partial follow check", user=target_user, error=sanitize_dashboard_error_text(wl_err))
+        try:
+            check_watchlist_absent_removals(target_user, relation, after_timeline)
+        except Exception as wl_abs_err:
+            debug_print("Watchlist absent removal check", user=target_user, error=sanitize_dashboard_error_text(wl_abs_err))
         return added
     except Exception as e:
         debug_print("Partial follow timeline harvest", error=sanitize_dashboard_error_text(e))
@@ -22371,6 +22379,60 @@ def check_watchlist_follow_changes(target: str, change_type: str, added: Sequenc
     return recorded
 
 
+# Checks watched profiles that have been absent from 5+ consecutive substantial scans on partial REST runs
+def check_watchlist_absent_removals(target: str, change_type: str, timeline: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if change_type not in ("followers", "followings") or not isinstance(timeline, dict):
+        return []
+    target = normalize_instagram_username(target)
+    with WATCHLIST_LOCK:
+        data = _load_watchlist_data()
+        watched = dict(data.get("watched", {}))
+        existing_hits = list(data.get("hits", []))
+    if not watched:
+        return []
+
+    bucket = timeline.get(change_type, {})
+    if not isinstance(bucket, dict) or not bucket:
+        return []
+    scan_ts = _resolve_substantial_scan_timestamps(timeline, change_type, bucket)
+    if len(scan_ts) < 5:
+        return []
+
+    ev = "stopped_following" if change_type == "followings" else "lost_follower"
+    recorded: List[Dict[str, Any]] = []
+    for norm, entry in watched.items():
+        if not isinstance(entry, dict) or not _watchlist_matches_target(entry, target):
+            continue
+        rec = bucket.get(norm)
+        if not isinstance(rec, dict):
+            continue
+        last_seen = str(rec.get("last_seen") or "")
+        if not last_seen:
+            continue
+        absent_scans = sum(1 for st in scan_ts if st > last_seen)
+        if absent_scans < 5:
+            continue
+        # Deduplicate: skip if an alert for this (target, watched, event) already fired at or after last_seen
+        already_logged = any(
+            isinstance(h, dict)
+            and h.get("target") == target
+            and h.get("watched") == norm
+            and h.get("event") == ev
+            and str(h.get("ts") or "") >= last_seen
+            for h in existing_hits
+        )
+        if already_logged:
+            continue
+        if change_type == "followings":
+            summary = f"@{target} likely unfollowed watched profile @{norm} (absent from {absent_scans} scans, last seen {last_seen})"
+        else:
+            summary = f"Watched profile @{norm} likely unfollowed @{target} (absent from {absent_scans} scans, last seen {last_seen})"
+        hit = _record_watchlist_hit(target, norm, ev, summary)
+        existing_hits.append(hit)
+        recorded.append(hit)
+    return recorded
+
+
 # Checks free-form text (such as a bio update) for @mentions of watched profiles
 def check_watchlist_text_interactions(target: str, event_kind: str, text: Any, url: str = "") -> List[Dict[str, Any]]:
     target = normalize_instagram_username(target)
@@ -22432,8 +22494,8 @@ def get_watchlist_dashboard_payload(configured_targets: Sequence[str]) -> Dict[s
     raw_hits = list(data.get("hits", []))
     is_multi = len(configured_targets) > 1
 
-    # Load saved follower/following sets and timelines once per target for instant cross-checking
-    target_sets: Dict[str, Tuple[set[str], set[str], Dict[str, Any]]] = {}
+    # Load saved follower/following sets, timelines and scan timestamps once per target for instant cross-checking
+    target_sets: Dict[str, Tuple[set[str], set[str], Dict[str, Any], List[str], List[str]]] = {}
     for target in configured_targets:
         try:
             t_norm = normalize_instagram_username(target)
@@ -22441,7 +22503,20 @@ def get_watchlist_dashboard_payload(configured_targets: Sequence[str]) -> Dict[s
             continue
         _, followers_set, followings_set = _load_coherent_follow_pair(t_norm, is_multi=is_multi)
         timeline = _load_or_seed_follow_timeline(t_norm, is_multi=is_multi)
-        target_sets[t_norm] = (followers_set, followings_set, timeline)
+        f_bucket = timeline.get("followers", {}) if isinstance(timeline.get("followers"), dict) else {}
+        g_bucket = timeline.get("followings", {}) if isinstance(timeline.get("followings"), dict) else {}
+        f_scan_ts = _resolve_substantial_scan_timestamps(timeline, "followers", f_bucket)
+        g_scan_ts = _resolve_substantial_scan_timestamps(timeline, "followings", g_bucket)
+        target_sets[t_norm] = (followers_set, followings_set, timeline, f_scan_ts, g_scan_ts)
+
+    def _extract_removed_ts(rec: Any) -> Optional[str]:
+        if not isinstance(rec, dict):
+            return None
+        events = rec.get("events") if isinstance(rec.get("events"), list) else []
+        for ev in reversed(events):
+            if isinstance(ev, dict) and ev.get("type") == "removed" and ev.get("ts"):
+                return str(ev.get("ts"))
+        return None
 
     watched_list: List[Dict[str, Any]] = []
     for handle in sorted(watched_map.keys()):
@@ -22449,7 +22524,7 @@ def get_watchlist_dashboard_payload(configured_targets: Sequence[str]) -> Dict[s
         if not isinstance(entry, dict):
             continue
         matches: List[Dict[str, Any]] = []
-        for t_norm, (f_set, g_set, tl) in target_sets.items():
+        for t_norm, (f_set, g_set, tl, f_scan_ts, g_scan_ts) in target_sets.items():
             if not _watchlist_matches_target(entry, t_norm):
                 continue
             is_follower = handle in f_set
@@ -22457,14 +22532,38 @@ def get_watchlist_dashboard_payload(configured_targets: Sequence[str]) -> Dict[s
             f_tl = tl.get("followers", {}).get(handle)
             g_tl = tl.get("followings", {}).get(handle)
             if is_follower or is_following or f_tl or g_tl:
+                f_status = f_tl.get("status") if isinstance(f_tl, dict) else None
+                g_status = g_tl.get("status") if isinstance(g_tl, dict) else None
+                f_last_seen = f_tl.get("last_seen") if isinstance(f_tl, dict) else None
+                g_last_seen = g_tl.get("last_seen") if isinstance(g_tl, dict) else None
+                f_absent = sum(1 for st in f_scan_ts if f_last_seen and st > f_last_seen) if f_last_seen else 0
+                g_absent = sum(1 for st in g_scan_ts if g_last_seen and st > g_last_seen) if g_last_seen else 0
+                f_likely_removed = bool(isinstance(f_tl, dict) and f_absent >= 5 and len(f_scan_ts) >= 5)
+                g_likely_removed = bool(isinstance(g_tl, dict) and g_absent >= 5 and len(g_scan_ts) >= 5)
+                follower_removed = bool((not is_follower and f_status == "removed") or f_likely_removed)
+                following_removed = bool((not is_following and g_status == "removed") or g_likely_removed)
+                masked_target = apply_privacy_substitutions(t_norm)
                 matches.append({
-                    "target": apply_privacy_substitutions(t_norm),
+                    "target": masked_target,
+                    "raw_target": t_norm if masked_target == t_norm else masked_target,
+                    "target_avatar_url": get_cached_avatar_url(t_norm),
                     "follows_target": is_follower,
                     "followed_by_target": is_following,
                     "follower_first_seen": f_tl.get("first_seen") if isinstance(f_tl, dict) else None,
                     "following_first_seen": g_tl.get("first_seen") if isinstance(g_tl, dict) else None,
-                    "follower_status": f_tl.get("status") if isinstance(f_tl, dict) else None,
-                    "following_status": g_tl.get("status") if isinstance(g_tl, dict) else None,
+                    "follower_last_seen": f_last_seen,
+                    "following_last_seen": g_last_seen,
+                    "follower_last_event_ts": f_tl.get("last_event_ts") if isinstance(f_tl, dict) else None,
+                    "following_last_event_ts": g_tl.get("last_event_ts") if isinstance(g_tl, dict) else None,
+                    "follower_removed_at": _extract_removed_ts(f_tl),
+                    "following_removed_at": _extract_removed_ts(g_tl),
+                    "follower_status": f_status,
+                    "following_status": g_status,
+                    "follower_absent_scans": f_absent,
+                    "following_absent_scans": g_absent,
+                    "follower_removed": follower_removed,
+                    "following_removed": following_removed,
+                    "both_removed": bool(follower_removed and following_removed),
                 })
         watched_list.append({
             "username": handle,
@@ -22480,10 +22579,14 @@ def get_watchlist_dashboard_payload(configured_targets: Sequence[str]) -> Dict[s
     for h in reversed(raw_hits):
         if not isinstance(h, dict):
             continue
+        raw_t = str(h.get("target") or "")
+        raw_w = str(h.get("watched") or "")
         sanitized_hits.append({
             "ts": h.get("ts"),
-            "target": apply_privacy_substitutions(str(h.get("target") or "")),
-            "watched": apply_privacy_substitutions(str(h.get("watched") or "")),
+            "target": apply_privacy_substitutions(raw_t),
+            "watched": apply_privacy_substitutions(raw_w),
+            "target_avatar_url": get_cached_avatar_url(raw_t) if raw_t else None,
+            "watched_avatar_url": get_cached_avatar_url(raw_w) if raw_w else None,
             "event": str(h.get("event") or ""),
             "summary": apply_privacy_substitutions(str(h.get("summary") or "")),
             "url": apply_privacy_substitutions(str(h.get("url") or "")),
