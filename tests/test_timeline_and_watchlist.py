@@ -987,6 +987,55 @@ class TestDashboardHydrationAndFollowChanges:
         old_partial_save = next(it for it in items if "from 2983 to 2984" in it["message"])
         assert old_partial_save["details"]["partial"] is True
 
+    # Partial removals pin Watchlist dates to immutable last_seen (never shifting to later scan dates) and log_activity avoids double TZ shift
+    def test_watchlist_dates_stay_pinned_to_last_seen_and_log_activity_respects_timezone(self, im_module, monkeypatch, tmp_path):
+        real_log_activity = im_module.log_activity
+        client = _client(im_module, monkeypatch, tmp_path, targets=["alice"])
+        monkeypatch.setattr(im_module, "send_notification_channels", lambda *a, **kw: (True, True))
+
+        # 1. Partial removal in timeline must NOT leak its later scan date into following_removed_at
+        tl_path = im_module._follow_timeline_path("alice", is_multi=False)
+        # 12 handles out of reported_count=24 -> partial (12 < 24-10) AND substantial (>= 50% coverage)
+        steady = [f"s{i}" for i in range(12)]
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followings", ["vip_user"] + steady, reported_count=24, timestamp_iso="2025-12-18T11:21:16+00:00"
+        )
+        # Later partial REST scan omits vip_user (recorded as partial removal on Dec 23)
+        im_module.record_follow_timeline_snapshot(
+            tl_path, "followings", steady, reported_count=24, timestamp_iso="2025-12-23T01:56:46+00:00"
+        )
+        for day in range(24, 29):
+            im_module.record_follow_timeline_snapshot(
+                tl_path, "followings", steady, reported_count=24, timestamp_iso=f"2025-12-{day:02d}T03:00:00+00:00", additive_only=True
+            )
+
+        im_module.add_watchlist_entry("vip_user")
+        tl_data = im_module._read_follow_timeline_file(tl_path)
+        hits = im_module.check_watchlist_absent_removals("alice", "followings", tl_data)
+        assert len(hits) == 1
+        # Hit timestamp is anchored to immutable last_seen, while detected_at tracks when the scan caught it
+        assert hits[0]["ts"] == "2025-12-18T11:21:16+00:00"
+        assert hits[0].get("detected_at")
+
+        # Subsequent call deduplicates and never shifts or re-emits the alert
+        assert im_module.check_watchlist_absent_removals("alice", "followings", tl_data) == []
+
+        wl = client.get("/api/watchlist").get_json()["watchlist"]
+        match = wl["watched"][0]["matches"][0]
+        assert match["following_removed"] is True
+        assert match["following_removed_at"] is None
+        assert match["following_last_seen"] == "2025-12-18T11:21:16+00:00"
+        assert wl["hits"][0]["ts"] == "2025-12-18T11:21:16+00:00"
+        assert wl["hits"][0]["detected_at"] == hits[0]["detected_at"]
+
+        # 2. log_activity must not double-subtract timezone offset in non-UTC timezones
+        monkeypatch.setattr(im_module, "LOCAL_TIMEZONE", "America/Sao_Paulo")
+        monkeypatch.setattr(im_module, "WEB_DASHBOARD_DATA", {"activities": [], "targets": {}, "session": {}})
+        fixed_local = im_module.local_timezone().localize(__import__("datetime").datetime(2026, 12, 28, 0, 7, 26))
+        monkeypatch.setattr(im_module, "now_local", lambda: fixed_local)
+        real_log_activity("Test TZ", user="alice")
+        assert im_module.WEB_DASHBOARD_DATA["activities"][0]["time"] == "00:07:26"
+
 
 class TestConsolidatedActiveBaseAndBrowserStatus:
     # Consolidated Active Base keeps active + observing (3-4x) handles, excludes 5x+ likely/confirmed removals and reports coverage metrics

@@ -3260,6 +3260,7 @@
             [/^last seen (.+)$/, 'visto por último $1'],
             [/^Last seen: (.+)$/, 'Visto por último: $1'],
             [/^Last seen (.+)$/, 'Visto por último $1'],
+            [/^\(detected (.+)\)$/, '(detectado em $1)'],
             [/^Followers: (\d+)$/, 'Seguidores: $1'],
             [/^Following: (\d+)$/, 'Seguindo: $1'],
             [/^Mutual: (\d+)$/, 'Mútuos: $1'],
@@ -6257,6 +6258,8 @@
                     hitsFeed.innerHTML = hits.map(h => {
                         const dt = h.ts ? new Date(h.ts) : null;
                         const tsDisplay = dt && !Number.isNaN(dt.getTime()) ? dt.toLocaleString() : (h.ts || '-');
+                        const detShort = (h.detected_at && h.detected_at !== h.ts) ? formatShortWatchDate(h.detected_at) : '';
+                        const detectedHtml = detShort ? `<span style="font-size: 11px; color: var(--text-muted);">(detected ${escapeHtml(detShort)})</span>` : '';
                         const safeHitUrl = safeUrl(h.url);
                         const linkHtml = safeHitUrl ? ` <a href="${escapeHtml(safeHitUrl)}" target="_blank" rel="noopener noreferrer" class="badge badge-info" style="text-decoration: none; margin-left: 6px;">Open ↗</a>` : '';
                         const avatarsHtml = (h.target || h.watched)
@@ -6270,6 +6273,7 @@
                             <div class="activity-item log-update">
                                 <div class="activity-time">
                                     <span>${escapeHtml(tsDisplay)}</span>
+                                    ${detectedHtml}
                                     <span class="badge badge-error">🎯 ${escapeHtml((h.event || 'alert').replace(/_/g, ' '))}</span>
                                 </div>
                                 <div class="activity-message">${avatarsHtml}${escapeHtml(h.summary || '')}${linkHtml}</div>

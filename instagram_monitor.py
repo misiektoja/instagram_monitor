@@ -4999,7 +4999,7 @@ def create_web_dashboard_app():
             if test_username:
                 with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
                     WEB_DASHBOARD_DATA['session']['active'] = True
-                    WEB_DASHBOARD_DATA['session']['last_tested'] = get_hour_min_from_ts(datetime.now(), show_seconds=True)
+                    WEB_DASHBOARD_DATA['session']['last_tested'] = get_hour_min_from_ts(now_local(), show_seconds=True)
 
                 msg = f"Session test successful for: {SESSION_USERNAME}"
                 log_activity(msg)
@@ -5079,7 +5079,7 @@ def create_web_dashboard_app():
                 if test_username:
                     with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
                         WEB_DASHBOARD_DATA['session']['active'] = True
-                        WEB_DASHBOARD_DATA['session']['last_refreshed'] = get_hour_min_from_ts(datetime.now(), show_seconds=True)
+                        WEB_DASHBOARD_DATA['session']['last_refreshed'] = get_hour_min_from_ts(now_local(), show_seconds=True)
 
                     msg = f"Session refreshed successfully for: {SESSION_USERNAME}"
                     log_activity(msg)
@@ -5095,7 +5095,7 @@ def create_web_dashboard_app():
                         L.save_session_to_file()
                         with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
                             WEB_DASHBOARD_DATA['session']['active'] = True
-                            WEB_DASHBOARD_DATA['session']['last_refreshed'] = get_hour_min_from_ts(datetime.now(), show_seconds=True)
+                            WEB_DASHBOARD_DATA['session']['last_refreshed'] = get_hour_min_from_ts(now_local(), show_seconds=True)
 
                         msg = f"Session re-authenticated and refreshed for: {SESSION_USERNAME}"
                         log_activity(msg)
@@ -5113,7 +5113,7 @@ def create_web_dashboard_app():
                     L.save_session_to_file()
                     with WEB_DASHBOARD_DATA_LOCK:  # type: ignore
                         WEB_DASHBOARD_DATA['session']['active'] = True
-                        WEB_DASHBOARD_DATA['session']['last_refreshed'] = get_hour_min_from_ts(datetime.now(), show_seconds=True)
+                        WEB_DASHBOARD_DATA['session']['last_refreshed'] = get_hour_min_from_ts(now_local(), show_seconds=True)
                     log_activity(f"Session created and saved", user=SESSION_USERNAME, level='system')
                     print(f"* Session created and saved for: {SESSION_USERNAME}")
                     print_cur_ts(newline=True)
@@ -5745,7 +5745,7 @@ def update_web_dashboard_data(targets=None, config=None, check_count=None, last_
 def log_activity(message, user=None, level='system', details=None, to_web=True):
     global DASHBOARD_DATA, WEB_DASHBOARD_DATA
 
-    timestamp_full = datetime.now()
+    timestamp_full = now_local()
     timestamp_str = get_hour_min_from_ts(timestamp_full, show_seconds=True)
 
     # Format message with user if provided
@@ -22711,11 +22711,12 @@ def extract_mentioned_usernames(text: Any) -> List[str]:
 
 
 # Records one watchlist hit, logs it to the dashboard and dispatches configured alert channels
-def _record_watchlist_hit(target: str, watched_user: str, event_kind: str, summary: str, url: str = "") -> Dict[str, Any]:
+def _record_watchlist_hit(target: str, watched_user: str, event_kind: str, summary: str, url: str = "", event_ts: Optional[str] = None) -> Dict[str, Any]:
     target = normalize_instagram_username(target)
     watched_user = normalize_instagram_username(watched_user)
-    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    hit = {
+    detected_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    ts = str(event_ts) if event_ts else detected_ts
+    hit: Dict[str, Any] = {
         "ts": ts,
         "target": target,
         "watched": watched_user,
@@ -22723,6 +22724,8 @@ def _record_watchlist_hit(target: str, watched_user: str, event_kind: str, summa
         "summary": summary,
         "url": url or f"https://www.instagram.com/{watched_user}/",
     }
+    if event_ts and str(event_ts) != detected_ts:
+        hit["detected_at"] = detected_ts
     with WATCHLIST_LOCK:
         data = _load_watchlist_data()
         hits = data.get("hits", [])
@@ -22839,7 +22842,7 @@ def check_watchlist_absent_removals(target: str, change_type: str, timeline: Dic
             and h.get("target") == target
             and h.get("watched") == norm
             and h.get("event") == ev
-            and str(h.get("ts") or "") >= last_seen
+            and (str(h.get("ts") or "") >= last_seen or str(h.get("detected_at") or "") >= last_seen)
             for h in existing_hits
         )
         if already_logged:
@@ -22848,7 +22851,7 @@ def check_watchlist_absent_removals(target: str, change_type: str, timeline: Dic
             summary = f"@{target} likely unfollowed watched profile @{norm} (absent from {absent_scans} scans, last seen {last_seen})"
         else:
             summary = f"Watched profile @{norm} likely unfollowed @{target} (absent from {absent_scans} scans, last seen {last_seen})"
-        hit = _record_watchlist_hit(target, norm, ev, summary)
+        hit = _record_watchlist_hit(target, norm, ev, summary, event_ts=last_seen)
         existing_hits.append(hit)
         recorded.append(hit)
     return recorded
@@ -22935,7 +22938,9 @@ def get_watchlist_dashboard_payload(configured_targets: Sequence[str]) -> Dict[s
             return None
         events = rec.get("events") if isinstance(rec.get("events"), list) else []
         for ev in reversed(events):
-            if isinstance(ev, dict) and ev.get("type") == "removed" and ev.get("ts"):
+            # Only confirmed (complete-snapshot) removals have a fixed removal timestamp;
+            # partial REST removals must fall back to the immutable last_seen date
+            if isinstance(ev, dict) and ev.get("type") == "removed" and not ev.get("partial", False) and ev.get("ts"):
                 return str(ev.get("ts"))
         return None
 
@@ -23002,13 +23007,26 @@ def get_watchlist_dashboard_payload(configured_targets: Sequence[str]) -> Dict[s
             continue
         raw_t = str(h.get("target") or "")
         raw_w = str(h.get("watched") or "")
+        ev_name = str(h.get("event") or "")
+        hit_ts = h.get("ts")
+        detected_at = h.get("detected_at")
+        # For legacy unfollow hits logged before event_ts/detected_at separation, pin to immutable last_seen when no confirmed removal exists
+        if not detected_at and ev_name in ("stopped_following", "lost_follower") and raw_t in target_sets and raw_w:
+            rel_key = "followings" if ev_name == "stopped_following" else "followers"
+            tl_rec = target_sets[raw_t][2].get(rel_key, {}).get(raw_w)
+            if isinstance(tl_rec, dict) and not _extract_removed_ts(tl_rec):
+                rec_last_seen = str(tl_rec.get("last_seen") or "")
+                if rec_last_seen and hit_ts and rec_last_seen < str(hit_ts):
+                    detected_at = hit_ts
+                    hit_ts = rec_last_seen
         sanitized_hits.append({
-            "ts": h.get("ts"),
+            "ts": hit_ts,
+            "detected_at": detected_at,
             "target": apply_privacy_substitutions(raw_t),
             "watched": apply_privacy_substitutions(raw_w),
             "target_avatar_url": get_cached_avatar_url(raw_t) if raw_t else None,
             "watched_avatar_url": get_cached_avatar_url(raw_w) if raw_w else None,
-            "event": str(h.get("event") or ""),
+            "event": ev_name,
             "summary": apply_privacy_substitutions(str(h.get("summary") or "")),
             "url": apply_privacy_substitutions(str(h.get("url") or "")),
         })
