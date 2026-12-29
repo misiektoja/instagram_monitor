@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="{{ default_language|default('pt-BR') }}" data-default-lang="{{ default_language|default('pt-BR') }}">
 
 <head>
     <meta charset="UTF-8">
@@ -1203,21 +1203,39 @@
         }
 
         .watchlist-rel-pill-mutual {
-            background: rgba(16, 185, 129, 0.14);
+            background: rgba(16, 185, 129, 0.16);
             color: #10b981;
-            border: 1px solid rgba(16, 185, 129, 0.32);
+            border: 1px solid rgba(16, 185, 129, 0.42);
         }
 
         .watchlist-rel-pill-follows {
-            background: rgba(16, 185, 129, 0.14);
-            color: #10b981;
-            border: 1px solid rgba(16, 185, 129, 0.28);
+            background: rgba(245, 158, 11, 0.16);
+            color: #f59e0b;
+            border: 1px solid rgba(245, 158, 11, 0.42);
         }
 
         .watchlist-rel-pill-following {
-            background: rgba(59, 130, 246, 0.15);
-            color: #60a5fa;
-            border: 1px solid rgba(59, 130, 246, 0.32);
+            background: rgba(56, 189, 248, 0.15);
+            color: #38bdf8;
+            border: 1px solid rgba(56, 189, 248, 0.40);
+        }
+
+        [data-theme="light"] .watchlist-rel-pill-mutual {
+            background: rgba(16, 185, 129, 0.14);
+            color: #047857;
+            border-color: rgba(4, 120, 87, 0.35);
+        }
+
+        [data-theme="light"] .watchlist-rel-pill-follows {
+            background: rgba(245, 158, 11, 0.16);
+            color: #b45309;
+            border-color: rgba(180, 83, 9, 0.35);
+        }
+
+        [data-theme="light"] .watchlist-rel-pill-following {
+            background: rgba(14, 165, 233, 0.14);
+            color: #0369a1;
+            border-color: rgba(3, 105, 161, 0.35);
         }
 
         .watchlist-rel-pill-removed {
@@ -1403,6 +1421,10 @@
         </div>
 
         <div class="sidebar-footer">
+            <button type="button" id="lang-toggle-btn" class="btn btn-secondary theme-toggle-btn" onclick="toggleLanguage()" style="margin-bottom: 6px;">
+                <span id="lang-toggle-icon">🇧🇷</span>
+                <span id="lang-toggle-label">Português (BR)</span>
+            </button>
             <button type="button" id="theme-toggle-btn" class="btn btn-secondary theme-toggle-btn" onclick="toggleTheme()">
                 <span id="theme-toggle-icon">☀️</span>
                 <span id="theme-toggle-label">Light Mode</span>
@@ -2176,6 +2198,16 @@
                     <div class="card-title">Logging & Advanced</div>
                     <div class="setting-row" style="padding: 8px 0;">
                         <div class="setting-info">
+                            <h4>Interface Language</h4>
+                            <p>Dashboard display language (PT-BR default)</p>
+                        </div>
+                        <select class="form-select" id="web-dashboard-language" onchange="setLanguage(this.value, false)" style="width: auto; min-width: 170px;">
+                            <option value="pt-BR">🇧🇷 Português (BR)</option>
+                            <option value="en">🇺🇸 English</option>
+                        </select>
+                    </div>
+                    <div class="setting-row" style="padding: 8px 0;">
+                        <div class="setting-info">
                             <h4>Show seconds in check times</h4>
                             <p>Applies to dashboard Last/Next Check (global + per-target)</p>
                         </div>
@@ -2249,7 +2281,7 @@
                     </div>
                     <div class="form-group" style="margin: 10px 0;" id="impersonate-group">
                         <label class="form-label">Impersonated Browser</label>
-                        <select class="form-input" id="impersonate">
+                        <select class="form-input" id="impersonate" onchange="updateConnectionNote()">
                             <option value="auto">Auto (match the user agent)</option>
                         </select>
                     </div>
@@ -2745,7 +2777,12 @@
             const icon = document.getElementById('theme-toggle-icon');
             const label = document.getElementById('theme-toggle-label');
             if (icon) icon.textContent = normalized === 'light' ? '🌙' : '☀️';
-            if (label) label.textContent = normalized === 'light' ? 'Dark Mode' : 'Light Mode';
+            if (label) {
+                const isPt = (window.currentLanguage || 'pt-BR') === 'pt-BR';
+                label.textContent = normalized === 'light'
+                    ? (isPt ? 'Modo Escuro' : 'Dark Mode')
+                    : (isPt ? 'Modo Claro' : 'Light Mode');
+            }
         }
 
         function toggleTheme() {
@@ -2771,6 +2808,732 @@
             }
             applyTheme('dark');
         })();
+
+        // =========================================================================
+        // Internationalization (PT-BR default + instant reversible EN switcher)
+        // =========================================================================
+        const I18N_PT_EXACT = {
+            // Sidebar & Navigation
+            'Dashboard': 'Painel',
+            'Targets': 'Alvos',
+            'Timeline': 'Linha do Tempo',
+            'Watchlist': 'Watchlist (Vigiados)',
+            'Session': 'Sessão',
+            'Settings': 'Configurações',
+            'Activity Log': 'Registro de Atividades',
+            'All Levels': 'Todos os Níveis',
+            'Info': 'Info',
+            'Warning': 'Avisos',
+            'System': 'Sistema',
+            'Error': 'Erros',
+            'Light Mode': 'Modo Claro',
+            'Dark Mode': 'Modo Escuro',
+            'Uptime:': 'Tempo ativo:',
+
+            // Dashboard Header & Quick Actions
+            '👤 User': '👤 Simples',
+            '⚙️ Config': '⚙️ Avançado',
+            'Stopped': 'Parado',
+            'Waiting': 'Aguardando',
+            'Pending': 'Pendente',
+            'Idle': 'Inativo',
+            'Offline (Read-Only)': 'Offline (Somente Leitura)',
+            'Add Target': 'Adicionar Alvo',
+            'Start All': 'Iniciar Todos',
+            'Recheck All': 'Rechecar Todos',
+            'Stop All': 'Parar Todos',
+            '🔒 Offline Viewer Mode (Read-Only)': '🔒 Modo Visualização Offline (Somente Leitura)',
+            '· Zero requests sent to Instagram. Start and Recheck controls are locked for account safety.': '· Zero requisições enviadas ao Instagram. Controles de Iniciar e Rechecar bloqueados por segurança.',
+
+            // Dashboard Stat Cards & Health Bar
+            'Active Targets': 'Alvos Ativos',
+            'Total Checks': 'Total de Checagens',
+            'Last Check': 'Última Checagem',
+            'Next Check': 'Próxima Checagem',
+            'Identities Today:': 'Identidades Hoje:',
+            'Failures Today:': 'Falhas Hoje:',
+            'Circuit Breaker:': 'Circuit Breaker:',
+            'Armed': 'Armado',
+            'Tripped': 'Acionado',
+            '(no budget cap)': '(sem teto diário)',
+
+            // Targets Table & Cards
+            'Monitored Targets': 'Alvos Monitorados',
+            'Filter targets...': 'Filtrar alvos...',
+            'Target': 'Alvo',
+            'Vis.': 'Vis.',
+            'Followers': 'Seguidores',
+            'Following': 'Seguindo',
+            'Posts': 'Posts',
+            'Reels': 'Reels',
+            'Story': 'Story',
+            'Status': 'Status',
+            'Tools': 'Ferramentas',
+            'Actions': 'Ações',
+            'Action': 'Ação',
+            'ACTION': 'AÇÃO',
+            'Yes': 'Sim',
+            'No': 'Não',
+            'Never': 'Nunca',
+            'PUB': 'PÚB',
+            'PRI': 'PRI',
+            'Last Fetched Update': 'Última Atualização Capturada',
+            'No posts, reels or stories fetched yet.': 'Nenhum post, reel ou story capturado ainda.',
+            'Recent Activity': 'Atividade Recente',
+            'No activity matches filters': 'Nenhuma atividade corresponde aos filtros',
+            'No targets configured yet': 'Nenhum alvo configurado ainda',
+            'View Post': 'Ver Post',
+            'View Story': 'Ver Story',
+            'View Media': 'Ver Mídia',
+            'Play Video': 'Reproduzir Vídeo',
+            'View': 'Ver',
+
+            // Tooltips & Target Buttons
+            'Recheck': 'Rechecar',
+            'Follow analysis': 'Análise de seguidores',
+            'Historical trends': 'Tendências históricas',
+            'Media gallery': 'Galeria de mídia',
+            'Start': 'Iniciar',
+            'Stop': 'Parar',
+            'Remove': 'Remover',
+            'Refresh': 'Atualizar',
+            'Clear': 'Limpar',
+            'Cancel': 'Cancelar',
+            'Close': 'Fechar',
+            'Load More': 'Carregar Mais',
+            'View full lifecycle': 'Ver ciclo de vida completo',
+            'View timeline dates': 'Ver datas na linha do tempo',
+
+            // Watchlist Page & Pills
+            'Watchlist & Alerts': 'Watchlist e Alertas',
+            '🔔 Enable Browser Alerts': '🔔 Ativar Alertas do Navegador',
+            '🔔 Browser Alerts Active': '🔔 Alertas do Navegador Ativos',
+            '🔄 Refresh': '🔄 Atualizar',
+            'Add Profile to Watchlist': 'Adicionar Perfil à Watchlist',
+            'Receive instant alerts whenever a monitored target follows, unfollows, is followed by, tags or mentions any profile below.': 'Receba alertas instantâneos sempre que um alvo monitorado seguir, deixar de seguir, for seguido por, marcar ou mencionar qualquer perfil abaixo.',
+            '@username to watch': '@usuário para vigiar',
+            'Optional label / note (e.g. Competitor, Friend)': 'Etiqueta / nota opcional (ex.: Amigo, Marca)',
+            'All Monitored Targets': 'Todos os Alvos Monitorados',
+            'Watch Profile': 'Vigiar Perfil',
+            'Watched Profiles': 'Perfis Vigiados',
+            'Watched Profiles (': 'Perfis Vigiados (',
+            'Detected Watchlist Alerts (': 'Alertas Detectados na Watchlist (',
+            '🗑️ Clear Alerts': '🗑️ Limpar Alertas',
+            'WATCHED PROFILE': 'PERFIL VIGIADO',
+            'Watched Profile': 'Perfil Vigiado',
+            'NOTE': 'NOTA',
+            'Note': 'Nota',
+            'SCOPE': 'ESCOPO',
+            'Scope': 'Escopo',
+            'CURRENT RELATIONSHIP & DATES': 'RELAÇÃO ATUAL E DATAS',
+            'Current Relationship & Dates': 'Relação Atual e Datas',
+            'All targets': 'Todos os alvos',
+            'No current match in saved lists': 'Sem correspondência nas listas salvas',
+            '⇄ Mutual': '⇄ Mútuo',
+            '→ Follows': '→ Segue o alvo',
+            '✓ Follows': '→ Segue o alvo',
+            '← Followed by': '← Alvo segue',
+            '✓ Followed by': '← Alvo segue',
+            '✕ Unfollowed': '✕ Deixou de seguir',
+            '✕ Target unfollowed': '✕ Alvo deixou de seguir',
+            '🚫 Both removed (or blocked)': '🚫 Ambos removidos (ou bloqueado)',
+            'Add to Watchlist': 'Adicionar à Watchlist',
+            'Watchlist Alerts': 'Alertas da Watchlist',
+            'Clear Alerts': 'Limpar Alertas',
+            'No watchlist alerts recorded yet.': 'Nenhum alerta da Watchlist registrado ainda.',
+            'No watchlist interactions detected yet.': 'Nenhuma interação da Watchlist detectada ainda.',
+            'No watched profiles yet.': 'Nenhum perfil vigiado ainda.',
+            'No watched profiles yet. Add any @username above.': 'Nenhum perfil vigiado ainda. Adicione qualquer @usuário acima.',
+            'No watched profiles yet. Add a username above to track when monitored targets interact with them.': 'Nenhum perfil vigiado ainda. Adicione um @ acima para acompanhar quando os alvos interagirem com ele.',
+            'Could not load watchlist': 'Não foi possível carregar a Watchlist',
+            'Failed to load watchlist': 'Falha ao carregar a Watchlist',
+            'View full date history': 'Ver histórico completo de datas',
+            'Open ↗': 'Abrir ↗',
+            'Optional note (e.g. friend, brand)...': 'Nota opcional (ex.: amigo, marca)...',
+            'Username to watch (e.g. username)': '@ do perfil para vigiar',
+            'Watch': 'Vigiar',
+            'Lifecycle': 'Ciclo de Vida',
+            'Browser notifications are not supported here': 'Notificações do navegador não são suportadas aqui',
+            'Browser desktop alerts enabled': 'Alertas do navegador ativados',
+            'Browser alerts permission was denied': 'Permissão de alertas do navegador negada',
+            'Enter a username to watch': 'Digite um @usuário para vigiar',
+            'Could not add profile to watchlist': 'Não foi possível adicionar o perfil à Watchlist',
+            'Failed to add profile to watchlist': 'Falha ao adicionar o perfil à Watchlist',
+            'Could not watch handle': 'Não foi possível vigiar o perfil',
+            'Failed to add to Watchlist': 'Falha ao adicionar à Watchlist',
+            'Failed to remove profile': 'Falha ao remover perfil',
+            'Watchlist alerts cleared': 'Alertas da Watchlist limpos',
+            'Failed to clear watchlist alerts': 'Falha ao limpar alertas da Watchlist',
+            'New Watchlist alert detected!': 'Novo alerta da Watchlist detectado!',
+            'Instagram Monitor — Watchlist Alert': 'Instagram Monitor — Alerta da Watchlist',
+            'A watched profile interacted with or followed/unfollowed a monitored target.': 'Um perfil vigiado interagiu ou seguiu/deixou de seguir um alvo monitorado.',
+            '🎯 started following': '🎯 começou a seguir',
+            '🎯 stopped following': '🎯 deixou de seguir',
+            '🎯 new follower': '🎯 novo seguidor',
+            '🎯 lost follower': '🎯 perdeu seguidor',
+            '🎯 bio mention': '🎯 menção na bio',
+            '🎯 post tag': '🎯 marcação em post',
+            '🎯 reel tag': '🎯 marcação em reel',
+            '🎯 collab tag': '🎯 marcação em collab',
+            '🎯 post mention': '🎯 menção em post',
+            '🎯 reel mention': '🎯 menção em reel',
+            '🎯 collab mention': '🎯 menção em collab',
+            '🎯 alert': '🎯 alerta',
+
+            // Follow Timeline Page
+            'Follow Timeline': 'Linha do Tempo de Follows',
+            'Tracked Accounts': 'Contas Rastreadas',
+            'New / Added': 'Novos / Adicionados',
+            'Removed / Unfollowed': 'Removidos / Unfollows',
+            'Re-followed': 'Voltaram a Seguir',
+            'All': 'Todos',
+            'All Events': 'Todos os Eventos',
+            'All Targets (Unified)': 'Todos os Alvos (Unificado)',
+            '🌐 All Targets (Unified)': '🌐 Todos os Alvos (Unificado)',
+            'Hide partial REST omissions': 'Ocultar omissões parciais REST',
+            'Search @username...': 'Buscar @usuário...',
+            'First Seen': 'Visto pela 1ª vez',
+            '✨ First Seen (Following)': '✨ Visto pela 1ª vez (Seguindo)',
+            '✨ First Seen (Follower)': '✨ Visto pela 1ª vez (Seguidor)',
+            'Started Following': 'Começou a Seguir',
+            '🟢 Started Following': '🟢 Começou a Seguir',
+            'New Follower': 'Novo Seguidor',
+            '🟢 New Follower': '🟢 Novo Seguidor',
+            'Unfollowed': 'Deixou de Seguir',
+            '🔴 Unfollowed': '🔴 Deixou de Seguir',
+            '🔴 Removed Follower': '🔴 Perdeu Seguidor',
+            '🔁 Re-followed': '🔁 Voltou a Seguir',
+            '🔁 Returned Follower': '🔁 Voltou a Ser Seguidor',
+            'Stopped Following': 'Parou de Seguir',
+            'Removed': 'Removido',
+            'Followed': 'Seguiu',
+            'Added': 'Adicionado',
+            'No timeline events match your filters.': 'Nenhum evento da linha do tempo corresponde aos filtros.',
+
+            // Follow Changes Modal & Hover Card
+            '🔄 Follow Changes': '🔄 Mudanças de Follow',
+            'Filter @username...': 'Filtrar @usuário...',
+            'Include partial REST discoveries': 'Incluir descobertas parciais REST',
+            '📌 Set cutoff now': '📌 Definir marco agora',
+            '📌 Reset to now': '📌 Zerar para agora',
+            '↩️ Remove cutoff': '↩️ Remover marco',
+            'Loading follow changes...': 'Carregando mudanças de follow...',
+            'Loading changes...': 'Carregando mudanças...',
+            'No detailed entries yet.': 'Nenhuma entrada detalhada ainda.',
+            'Click pill for full list & cutoff controls →': 'Clique no selo para lista completa e controles de corte →',
+            'Discovered in latest scan (no cutoff locked yet)': 'Descoberto na última varredura (sem marco definido)',
+            'Absent from 5+ consecutive scans (Last seen date shown)': 'Ausente em 5+ varreduras seguidas (data de último visto)',
+            'New in latest scan': 'Novo na última varredura',
+            'New since cutoff (partial)': 'Novo após o corte (parcial)',
+            'Discovered (partial)': 'Descoberto (parcial)',
+            '🤝 Also follows back': '🤝 Segue de volta',
+            '🚫 Does not follow back': '🚫 Não segue de volta',
+            '🤝 Target also follows': '🤝 Alvo também segue',
+            '🚫 Target does not follow': '🚫 Alvo não segue',
+            '💔 Unfollowed back': '💔 Deixou de seguir de volta',
+            '💔 Target unfollowed': '💔 Alvo deixou de seguir',
+            'Accounts absent from 5+ consecutive scans (>99.5% likely unfollowed). Timestamp shows when each account was last seen before vanishing. Very recent drops converge after ~5 scans.': 'Contas ausentes em 5+ varreduras seguidas (>99,5% chance de unfollow). A data mostra quando cada conta foi vista pela última vez antes de sumir. Quedas muito recentes convergem após ~5 varreduras.',
+            'Showing brand-new handles discovered in the latest scan (enable "Include partial REST discoveries" to see older baseline builds).': 'Mostrando perfis inéditos descobertos na última varredura (marque "Incluir descobertas parciais REST" para ver o histórico anterior).',
+            'First-time handles seen after the baseline cutoff (includes newly added accounts plus any previously uncached accounts returned by Instagram REST).': 'Perfis vistos pela 1ª vez após o marco inicial (inclui novas contas + contas antigas retornadas pela 1ª vez via REST).',
+            'Optional: click "Set cutoff now" to zero the dashboard [+N] [-N] badges from this moment forward. Nothing is deleted — full history always stays in Timeline.': 'Opcional: clique em "Definir marco agora" para zerar os balõezinhos [+N] [-N] do painel a partir deste momento. Nada é apagado — todo o histórico continua na Linha do Tempo.',
+            'Tip: enable "Include partial REST discoveries" above to inspect all historical partial pagination entries.': 'Dica: marque "Incluir descobertas parciais REST" acima para ver entradas de paginação parcial.',
+
+            // Follow Analysis Modal
+            '📊 Follow Analysis': '📊 Análise de Seguidores',
+            'Consolidated Active': 'Base Consolidada Ativa',
+            'Accumulated': 'Acumulado',
+            'Latest Snapshot': 'Último Snapshot',
+            '⬇️ Export CSV': '⬇️ Exportar CSV',
+            '🔄 Recent Changes': '🔄 Mudanças Recentes',
+            'No matching handles found.': 'Nenhum perfil encontrado.',
+            'No saved lists to analyze yet.': 'Nenhuma lista salva para analisar ainda.',
+            'Data Reliability & Coverage': 'Confiabilidade e Cobertura dos Dados',
+            'Checking browser mode compatibility...': 'Verificando compatibilidade do modo Navegador...',
+            '✅ Browser mode ready': '✅ Modo Navegador pronto para uso',
+            '⚠️ Browser mode needs adjustment': '⚠️ Modo Navegador precisa de ajuste',
+            'Tip: Auto (REST) + Consolidated Active Base is faster, safer and collects user IDs and avatars. Use Browser mode only occasionally for a full manual snapshot.': 'Dica: Auto (REST) + Base Consolidada Ativa é mais rápido, seguro e coleta IDs e avatares. Use o modo Navegador apenas pontualmente para tirar uma foto completa manual.',
+            'The browser source drives a real browser and needs Playwright. It is experimental and risks the logged-in account.': 'O modo Navegador controla um navegador real via Playwright. É experimental, mais lento e aumenta a exposição da conta logada.',
+            'Playwright and browser binary are ready': 'Playwright e binário do navegador prontos',
+
+            // Historical Trends Modal
+            '📈 Historical Trends': '📈 Tendências Históricas',
+            'Loading historical trends...': 'Carregando tendências históricas...',
+            'Followers Net': 'Saldo de Seguidores',
+            'Following Net': 'Saldo de Seguindo',
+            'Data Points': 'Pontos de Dados',
+            'Parsed from local logs': 'Lido dos logs locais',
+            'Followers Evolution': 'Evolução de Seguidores',
+            'Following Evolution': 'Evolução de Seguindo',
+            'Recent Checkpoints': 'Checkpoints Recentes',
+            'Timestamp': 'Data / Hora',
+            'No historical checkpoints recorded yet for this target.': 'Nenhum checkpoint histórico registrado para este alvo ainda.',
+            'No historical data points yet.': 'Sem pontos históricos ainda.',
+
+            // Handle Lifecycle Modal
+            '📅 Handle Lifecycle': '📅 Histórico do Perfil',
+            'Loading lifecycle...': 'Carregando histórico...',
+            'Could not load handle lifecycle': 'Não foi possível carregar o histórico do perfil',
+            'Failed to load handle lifecycle': 'Falha ao carregar o histórico do perfil',
+            'Failed to load follow timeline': 'Falha ao carregar a linha do tempo',
+            'As Follower': 'Como Seguidor',
+            'As Following': 'Em Seguindo',
+            'In Following': 'Em Seguindo',
+            'Never recorded in this list.': 'Nunca registrado nesta lista.',
+            'Partial snapshot': 'Snapshot parcial',
+            'active': 'ativo',
+            'removed': 'removido',
+            'First seen': 'Visto pela 1ª vez',
+            'First seen:': 'Visto pela 1ª vez:',
+            'Last seen': 'Visto por último',
+            'Last seen:': 'Visto por último:',
+            'Seen count': 'Vezes visto',
+            'Seen in snapshots:': 'Visto em snapshots:',
+            'Missed streak:': 'Ausências seguidas:',
+            'Removals:': 'Remoções:',
+            'Re-follows:': 'Voltou a seguir:',
+
+            // Media Gallery Modal
+            '🖼️ Media Gallery': '🖼️ Galeria de Mídia',
+            'Stories': 'Stories',
+            'Profile Pics': 'Fotos de Perfil',
+            'Collab': 'Collab',
+            'Loading media...': 'Carregando mídia...',
+            'Media Preview': 'Visualização de Mídia',
+            'No downloaded media found for this filter.': 'Nenhuma mídia baixada encontrada para este filtro.',
+
+            // Activity Log & Saved History
+            'Live Session': 'Sessão ao Vivo',
+            'Saved History': 'Histórico Salvo',
+            'All Types': 'Todos os Tipos',
+            'All Event Types': 'Todos os Tipos de Evento',
+            'Posts & Reels': 'Posts e Reels',
+            'Profile & Bio': 'Perfil e Bio',
+            'No activity yet': 'Nenhuma atividade ainda',
+            'Search saved events...': 'Buscar eventos salvos...',
+            'Click Saved History to load persisted CSV and log events': 'Clique em Histórico Salvo para carregar eventos salvos em CSV e logs',
+            'All Targets': 'Todos os Alvos',
+            'Search logs...': 'Buscar nos registros...',
+            'Who changed': 'Quem mudou',
+            '👁️ Who changed': '👁️ Quem mudou',
+            'Clear Log': 'Limpar Log',
+            '⚠️ Partial scan': '⚠️ Varredura parcial',
+            'Followings': 'Seguindo',
+            'followings': 'seguindo',
+            'followers': 'seguidores',
+            'Profile': 'Perfil',
+            'profile': 'perfil',
+            'Started monitoring': 'Monitoramento iniciado',
+            'Stopped monitoring': 'Monitoramento parado',
+            'Added target': 'Alvo adicionado',
+            'Removed target': 'Alvo removido',
+            'Recheck triggered': 'Rechecagem acionada',
+            'Recheck triggered (will override hours range for the next cycle)': 'Rechecagem acionada (vai ignorar a janela de horários no próximo ciclo)',
+            'Started downloading followers': 'Iniciando download de seguidores',
+            'Started downloading followings': 'Iniciando download de seguindo',
+            'Incomplete followers list returned, baseline not saved': 'Lista de seguidores incompleta retornada; base salva mantida',
+            'Incomplete followings list returned, baseline not saved': 'Lista de seguindo incompleta retornada; base salva mantida',
+            'Profile picture display:      Disabled': 'Exibição de foto de perfil: Desativada',
+            'Profile picture changes:      True': 'Monitoramento de foto de perfil: Ativado',
+            'Profile picture changes:      False': 'Monitoramento de foto de perfil: Desativado',
+            'Detect collab posts:          True': 'Detecção de posts collab: Ativada',
+            'Detect collab posts:          False': 'Detecção de posts collab: Desativada',
+
+            // Session Page
+            'Session Management': 'Gerenciamento de Sessão',
+            'Instagram Session': 'Sessão do Instagram',
+            'Test Session': 'Testar Sessão',
+            'Refresh Session': 'Atualizar Sessão',
+            'Clear Session': 'Limpar Sessão',
+            'Import Browser Session': 'Importar Sessão do Navegador',
+            'Import Session': 'Importar Sessão',
+            'Session Username': 'Usuário da Sessão',
+            'Session Status': 'Status da Sessão',
+            'Active': 'Ativa',
+            'Inactive': 'Inativa',
+
+            // Settings Page
+            'Save Settings': 'Salvar Configurações',
+            'Generate Config': 'Gerar Config',
+            '🛡️ Account Safety Presets': '🛡️ Presets de Segurança da Conta',
+            'Apply recommended intervals and anti-detection flags in one click, then press': 'Aplique intervalos recomendados e travas anti-detecção em 1 clique e depois pressione',
+            'to persist.': 'para gravar.',
+            '🛡️ Ultra Safe (Recommended)': '🛡️ Ultra Seguro (Recomendado)',
+            '6h interval ±30–60m · Be Human ON · Churn OFF · Lowest risk': 'Intervalo 6h ±30–60m · Modo Humano ON · Churn OFF · Menor risco',
+            '⚖️ Balanced': '⚖️ Balanceado',
+            '3h interval ±15–30m · Be Human ON · Churn OFF': 'Intervalo 3h ±15–30m · Modo Humano ON · Churn OFF',
+            '⚡ Frequent (Higher Risk)': '⚡ Frequente (Maior Risco)',
+            '1.5h interval ±10–20m · Be Human ON · Churn OFF': 'Intervalo 1h30 ±10–20m · Modo Humano ON · Churn OFF',
+            'Check Intervals': 'Intervalos de Checagem',
+            'Base Interval (sec)': 'Intervalo Base (seg)',
+            'Liveness Check (sec)': 'Checagem de Atividade (seg)',
+            'Random Variation Low (sec)': 'Variação Aleatória Mín. (seg)',
+            'Random Variation High (sec)': 'Variação Aleatória Máx. (seg)',
+            'Tracking Options': 'Opções de Rastreamento',
+            'Be Human Mode': 'Modo Humano (Be Human)',
+            'Perform random human-like actions': 'Simula pausas e ações mais humanas',
+            'Skip Session Login': 'Pular Login de Sessão',
+            'Anonymous mode (limited info)': 'Modo anônimo (dados limitados)',
+            'Profile Pic Monitoring': 'Monitorar Foto de Perfil',
+            'Detect changes to profile picture': 'Detecta trocas na foto de perfil',
+            'Follower Churn Detection': 'Detecção de Troca Empatada (Churn)',
+            'Detect additions/removals even if count is same': 'Baixa listas mesmo sem mudar o total (alto consumo)',
+            'Skip Follow Changes': 'Ignorar Mudanças de Follow',
+            'Do not report followers/followings changes': 'Não reportar mudanças em seguidores/seguindo',
+            'Skip Followers': 'Pular Seguidores',
+            'Skip Followings': 'Pular Seguindo',
+            'Skip Stories': 'Pular Stories',
+            'Skip Posts': 'Pular Posts',
+            'Get More Post Details': 'Mais Detalhes dos Posts',
+            'Detailed fetch for each post': 'Busca detalhada em cada post',
+            'Detect Collab Posts': 'Detectar Posts Collab',
+            'Probe private accounts for visible collab posts': 'Verifica posts em collab visíveis em contas privadas',
+            'Cache Follower Avatars': 'Salvar Avatares Localmente',
+            'Save the first profile picture seen for each discovered account locally (no extra API calls)': 'Salva a 1ª foto de perfil vista de cada conta localmente (sem requisições extras)',
+            'Email Notifications': 'Notificações por E-mail',
+            'Status & Profile changes': 'Mudanças de status e perfil',
+            'New posts, reels, stories, bio, pic': 'Novos posts, reels, stories, bio e foto',
+            'Follower changes': 'Mudanças de seguidores',
+            'New followers or un-follows': 'Novos seguidores ou unfollows',
+            'Error alerts': 'Alertas de erro',
+            'Critical monitoring errors': 'Erros críticos do monitoramento',
+            'Fetch Hours Range': 'Janela de Horários',
+            'Limit fetching to specific hours': 'Limitar consultas a horários específicos',
+            'Only fetch updates within the defined ranges': 'Consultar atualizações apenas dentro dos intervalos definidos',
+            'Instagram Connection': 'Conexão com Instagram',
+            'HTTP Backend': 'Backend HTTP',
+            'Impersonated Browser': 'Navegador Simulado',
+            'Follower List Source': 'Fonte da Lista de Seguidores',
+            'Backend changes take effect on the next Instagram request.': 'Alterações de conexão entram em vigor na próxima requisição.',
+            'Proxy Settings': 'Configurações de Proxy',
+            'Proxies Enabled for Instagram': 'Proxy Ativo para Instagram',
+            'Proxies Enabled for Webhooks': 'Proxy Ativo para Webhooks',
+            'Proxies Enabled for Media Downloads': 'Proxy Ativo para Download de Mídia',
+            'Proxy URL': 'URL do Proxy',
+            'Proxy Certificate (optional)': 'Certificado do Proxy (opcional)',
+            'Logging & Advanced': 'Logs e Avançado',
+            'Interface Language': 'Idioma da Interface',
+            'Dashboard display language (PT-BR default)': 'Idioma de exibição do painel (PT-BR padrão)',
+            'Show seconds in check times': 'Mostrar segundos nos horários',
+            'Applies to dashboard Last/Next Check (global + per-target)': 'Aplica-se à Última/Próxima Checagem no painel',
+            '12-hour Time Format': 'Formato 12 horas (AM/PM)',
+            'Use AM/PM format instead of 24h': 'Usa AM/PM em vez de 24h',
+            'Webhook Notifications': 'Notificações por Webhook',
+            'SMTP Settings': 'Configurações SMTP',
+
+            // Add Target & Warning Modals
+            'Instagram Username': 'Usuário do Instagram',
+            'Start monitoring immediately': 'Iniciar monitoramento imediatamente',
+            'Warning': 'Aviso',
+            'I Understand, Proceed': 'Entendi, Prosseguir',
+            'Settings saved': 'Configurações salvas',
+            'Baseline cutoff removed.': 'Marco inicial removido.',
+            'Baseline cutoff set — badges now count only changes after this moment!': 'Marco inicial definido — os selos agora contam apenas mudanças a partir de agora!',
+        };
+
+        const I18N_PT_PATTERNS = [
+            [/^Watched Profiles \((\d+)\)$/, 'Perfis Vigiados ($1)'],
+            [/^Detected Watchlist Alerts \((\d+)\)$/, 'Alertas Detectados na Watchlist ($1)'],
+            [/^Only (@.+)$/, 'Somente $1'],
+            [/^Watching (@.+)$/, 'Vigiando $1'],
+            [/^Added (@.+) to Watchlist$/, '$1 adicionado à Watchlist'],
+            [/^Removed (@.+) from Watchlist$/, '$1 removido da Watchlist'],
+            [/^Monitored target: (@.+)$/, 'Alvo monitorado: $1'],
+            [/^(@\S+) started following watched profile (@\S+)$/, '$1 começou a seguir o perfil vigiado $2'],
+            [/^Watched profile (@\S+) started following (@\S+)$/, 'O perfil vigiado $1 começou a seguir $2'],
+            [/^(@\S+) unfollowed watched profile (@\S+)$/, '$1 deixou de seguir o perfil vigiado $2'],
+            [/^Watched profile (@\S+) unfollowed (@\S+)$/, 'O perfil vigiado $1 deixou de seguir $2'],
+            [/^(@\S+) likely unfollowed watched profile (@\S+) \(absent from (\d+) scans, last seen ([^)]+)\)$/, (_, t, w, n, dt) => `${t} provavelmente deixou de seguir o perfil vigiado ${w} (ausente em ${n} varreduras, visto por último em ${formatShortWatchDate(dt)})`],
+            [/^Watched profile (@\S+) likely unfollowed (@\S+) \(absent from (\d+) scans, last seen ([^)]+)\)$/, (_, w, t, n, dt) => `O perfil vigiado ${w} provavelmente deixou de seguir ${t} (ausente em ${n} varreduras, visto por último em ${formatShortWatchDate(dt)})`],
+            [/^(@\S+) tagged watched profile (@\S+) in a (.+)$/, '$1 marcou o perfil vigiado $2 em um $3'],
+            [/^(@\S+) mentioned watched profile (@\S+) in a (.+) caption$/, '$1 mencionou o perfil vigiado $2 na legenda de um $3'],
+            [/^(@\S+) mentioned watched profile (@\S+) in (.+)$/, (_, t, w, where) => `${t} mencionou o perfil vigiado ${w} em ${where === 'bio mention' ? 'menção na bio' : where}`],
+            [/^(@\S+ ↔ @\S+) \(click for full timeline\)$/, '$1 (clique para ver o histórico completo)'],
+            [/^Follows target since: (.+)$/, 'Segue o alvo desde: $1'],
+            [/^Followed by target since: (.+)$/, 'Seguido pelo alvo desde: $1'],
+            [/^Unfollowed target \((.+)\)$/, (_, d) => `Deixou de seguir o alvo (${d.replace(/^last seen /, 'visto por último ')})`],
+            [/^Target unfollowed \((.+)\)$/, (_, d) => `Alvo deixou de seguir (${d.replace(/^last seen /, 'visto por último ')})`],
+            [/^Follower side: (removed|last seen) (.+)$/, (_, st, d) => `Lado seguidor: ${st === 'removed' ? 'removido em ' : 'visto por último em '}${d}`],
+            [/^Following side: (removed|last seen) (.+)$/, (_, st, d) => `Lado seguindo: ${st === 'removed' ? 'removido em ' : 'visto por último em '}${d}`],
+            [/^Monitoring \((\d+)\)$/, 'Monitorando ($1)'],
+            [/^since (.+)$/, 'desde $1'],
+            [/^Since (.+)$/, 'Desde $1'],
+            [/^last seen (.+)$/, 'visto por último $1'],
+            [/^Last seen: (.+)$/, 'Visto por último: $1'],
+            [/^Last seen (.+)$/, 'Visto por último $1'],
+            [/^Followers: (\d+)$/, 'Seguidores: $1'],
+            [/^Following: (\d+)$/, 'Seguindo: $1'],
+            [/^Mutual: (\d+)$/, 'Mútuos: $1'],
+            [/^Follower snapshot: (.+) • Following snapshot: (.+)$/, 'Snapshot seguidores: $1 • Snapshot seguindo: $2'],
+            [/^Not Following Back \((\d+)\)$/, 'Não Seguem de Volta ($1)'],
+            [/^Fans \((\d+)\)$/, 'Fãs ($1)'],
+            [/^Mutual \((\d+)\)$/, 'Mútuos ($1)'],
+            [/^\+ Added \((\d+)\)$/, '+ Adicionados ($1)'],
+            [/^- Removed \((\d+)\)$/, '- Removidos ($1)'],
+            [/^Showing (\d+) of (\d+) handles$/, 'Exibindo $1 de $2 perfis'],
+            [/^Showing (\d+) of (\d+) timeline events$/, 'Exibindo $1 de $2 eventos da timeline'],
+            [/^Showing (\d+) of (\d+) Followers \((.+)\)$/, 'Exibindo $1 de $2 Seguidores ($3)'],
+            [/^Showing (\d+) of (\d+) Following \((.+)\)$/, 'Exibindo $1 de $2 Seguindo ($3)'],
+            [/^Showing latest (\d+) of (\d+) — click pill to view all$/, 'Mostrando os últimos $1 de $2 — clique no selo para ver todos'],
+            [/^Likely unfollowed \(absent (\d+)x\)$/, 'Provável unfollow (ausente $1x)'],
+            [/^Likely unfollowed \(absent (\d+)x · ([0-9.]+)%\)$/, 'Provável unfollow (ausente $1x · $2%)'],
+            [/^Confirmed unfollowed \(100%\)$/, 'Unfollow confirmado (100%)'],
+            [/^🟡 Observing \((\d+)\/5\)$/, '🟡 Em observação ($1/5)'],
+            [/^🟢 (\d+) active$/, '🟢 $1 ativos'],
+            [/^🟡 (\d+) observing$/, '🟡 $1 em observação'],
+            [/^🔴 (\d+) likely unfollowed$/, '🔴 $1 prováveis unfollows'],
+            [/^✅ (\d+) confirmed removed$/, '✅ $1 removidos confirmados'],
+            [/^Avg coverage: ([0-9.]+)% \((\d+) scans\)$/, 'Cobertura média: $1% ($2 varreduras)'],
+            [/^Consolidated: (\d+) \/ (\d+) official \(([0-9.]+)%\)$/, 'Base consolidada: $1 / $2 oficiais ($3%)'],
+            [/^Consolidated: (\d+) active$/, 'Base consolidada: $1 ativos'],
+            [/^Coverage ~([0-9.]+)% · Consolidated active: (\d+)(.*)$/, (_, cov, cons, rest) => `Cobertura ~${cov}% · Base consolidada ativa: ${cons}${rest.replace('Under observation (3–4x):', 'Em observação (3–4x):')}`],
+            [/^Unconfirmed REST omission \((\d+)x\)$/, 'Omissão REST não confirmada ($1x)'],
+            [/^(\d+)% Downloading Following \((\d+) \/ (\d+)\)(.*)$/, (_, p, c, t, r) => `${p}% Baixando Seguindo (${c} / ${t})${r.replace('pause', 'pausa')}`],
+            [/^(\d+)% Downloading Followers \((\d+) \/ (\d+)\)(.*)$/, (_, p, c, t, r) => `${p}% Baixando Seguidores (${c} / ${t})${r.replace('pause', 'pausa')}`],
+            [/^🔄 Follow Changes — (@.+)$/, '🔄 Mudanças de Follow — $1'],
+            [/^📈 Historical Trends — (@.+)$/, '📈 Tendências Históricas — $1'],
+            [/^🖼️ Media Gallery — (@.+)$/, '🖼️ Galeria de Mídia — $1'],
+            [/^📅 Handle Lifecycle — (.+)$/, '📅 Histórico do Perfil — $1'],
+            [/^📌 Baseline marker \(Cutoff\) active \((.+)\)$/, (_, src) => `📌 Marco inicial (Cutoff) ativo (${src === 'Complete report' ? 'Relatório completo' : 'Corte manual'})`],
+            [/^📌 Baseline marker \(Cutoff\) not set \((\d+) (Followers|Following) mapped\)$/i, (_, n, rel) => `📌 Marco inicial (Cutoff) não definido (${n} ${rel.toLowerCase() === 'followers' ? 'seguidores' : 'seguindo'} mapeados)`],
+            [/^No (additions|removals) recorded for (followers|followings)\.$/, (_, k, r) => `Nenhuma ${k === 'removals' ? 'remoção' : 'adição'} registrada em ${r === 'followers' ? 'seguidores' : 'seguindo'}.`],
+            [/^· (\d+) profiles?$/, (_, n) => `· ${n} ${Number(n) === 1 ? 'perfil' : 'perfis'}`],
+            [/^Follows (@.+)$/, 'Segue $1'],
+            [/^Followed by (@.+)$/, 'Seguido por $1'],
+            [/^Also in (@\S+) \((followers|followings|following)\)$/, (_, u, r) => `Também em ${u} (${r === 'followers' ? 'seguidores' : 'seguindo'})`],
+            [/^Added target: (.+)$/, 'Alvo adicionado: $1'],
+            [/^Applied "(.+)" safety preset — click Save Settings to persist\.$/, 'Preset de segurança "$1" aplicado — clique em Salvar Configurações para gravar.'],
+            [/^⚠️ Official (Followers|Following) count changed by (.+)$/, (_, r, s) => `⚠️ Contador oficial de ${r === 'Followers' ? 'Seguidores' : 'Seguindo'} mudou em ${s}`],
+            [/^→ started following →$/, '→ começou a seguir →'],
+            [/^→ followed by →$/, '→ seguido por →'],
+            [/^→ unfollowed →$/, '→ deixou de seguir →'],
+            // Live Activity Log & Saved History log patterns (translates all existing & future logs cleanly)
+            [/^The (followers|followings) list came back with (\d+) of about (\d+) while (\d+) were already saved, so the saved list is kept$/, (_, k, got, exp, prev) => `A lista de ${k === 'followers' ? 'seguidores' : 'seguindo'} retornou ${got} de ~${exp} enquanto ${prev} já estavam salvas; lista salva mantida`],
+            [/^Followers number changed for user (\S+) from (\d+) to (\d+) \(([^)]+)\)$/, 'Número de seguidores de $1 mudou de $2 para $3 ($4)'],
+            [/^Followings number changed by user (\S+) from (\d+) to (\d+) \(([^)]+)\)$/, 'Número de seguindo de $1 mudou de $2 para $3 ($4)'],
+            [/^Posts number changed for user (\S+) from (\d+) to (\d+) \(([^)]+)\)$/, 'Número de posts de $1 mudou de $2 para $3 ($4)'],
+            [/^Followers list changed for user (\S+) \(count: (\d+)\)$/, 'Lista de seguidores de $1 atualizada (total: $2)'],
+            [/^Followings list changed for user (\S+) \(count: (\d+)\)$/, 'Lista de seguindo de $1 atualizada (total: $2)'],
+            [/^Timeline harvested (\d+) newly discovered (followers|followings) handle\(s\) from incomplete scan \((\d+) tracked\)(.*)$/, (_, n, k, tr, rest) => `Timeline capturou ${n} novo(s) perfil(is) em ${k === 'followers' ? 'seguidores' : 'seguindo'} de varredura parcial (${tr} rastreados)${rest}`],
+            [/^Fetching (\d+) accounts in batches of (\d+) accounts with a (\d+) second delay$/, 'Buscando $1 contas em lotes de $2 com pausa de $3s'],
+            [/^Finished downloading (followers|followings): (\d+), fetched in (.+)$/, (_, k, n, dur) => `Download de ${k === 'followers' ? 'seguidores' : 'seguindo'} concluído: ${n} contas (em ${dur.replace(/\bminutes?\b/g, 'min').replace(/\bseconds?\b/g, 's').replace(/\bhours?\b/g, 'h')})`],
+            [/^(Followers|Followings) \((\d+)\) actual \((\d+)\) loaded from file(.*)$/, (_, k, n, act, rest) => `${k === 'Followers' ? 'Seguidores' : 'Seguindo'} (${n}) / oficial (${act}) carregado do arquivo${rest}`],
+            [/^(Followers|Followings) \((\d+)\) saved to file '([^']+)'$/, (_, k, n, f) => `${k === 'Followers' ? 'Seguidores' : 'Seguindo'} (${n}) salvo em '${f}'`],
+            [/^Profile picture '([^']+)' already exists$/, "Foto de perfil '$1' já existe"],
+            [/^Profile picture already exists \(added (.+)\)$/, 'Foto de perfil já existe (adicionada em $1)'],
+            [/^Profile picture has been added on (.+)$/, 'Foto de perfil adicionada em $1'],
+            [/^Profile picture display:\s*(.+)$/, (_, v) => `Exibição de foto de perfil: ${v === 'Disabled' ? 'Desativada' : v}`],
+            [/^Profile picture changes:\s*(True|False)$/, (_, v) => `Monitoramento de foto de perfil: ${v === 'True' ? 'Ativado' : 'Desativado'}`],
+            [/^Detect collab posts:\s*(True|False)$/, (_, v) => `Detecção de posts collab: ${v === 'True' ? 'Ativada' : 'Desativada'}`],
+            [/^Newest (post|reel) for user (\S+):$/, (_, k, u) => `${k === 'reel' ? 'Reel' : 'Post'} mais recente de ${u}:`],
+            [/^User (\S+) has (\d+) story items?:$/, 'Usuário $1 tem $2 item(ns) nos stories:'],
+            [/^User (\S+) has new story item:$/, 'Usuário $1 publicou novo story:'],
+            [/^Profile visibility changed for user (\S+) to (private|public)\s*!$/, (_, u, v) => `Visibilidade do perfil de ${u} mudou para ${v === 'private' ? 'privado' : 'público'}!`],
+            [/^Settings updated:\s*(.+)$/, 'Configurações atualizadas: $1'],
+            [/^(Set|Cleared) follow baseline cutoff \((.+)\)$/, (_, act, rel) => `${act === 'Set' ? 'Marco inicial definido' : 'Marco inicial removido'} (${rel === 'followers' ? 'seguidores' : rel === 'followings' ? 'seguindo' : 'todos'})`],
+            [/^Session test successful for:\s*(.+)$/, 'Teste de sessão bem-sucedido para: $1'],
+            [/^Session test failed for:\s*(.+)$/, 'Falha no teste de sessão para: $1'],
+            [/^Error: ConnectionException: 302 Found when accessing (.+)$/, 'Erro: Redirecionamento 302 (sessão expirada ou verificação) ao acessar $1'],
+            [/^Skipping name fetch: daily identity budget of (\d+) is spent(.*)$/, 'Pulando busca de nomes: limite diário de $1 identidades atingido$2'],
+            [/^Skipping name fetch: circuit breaker tripped(.*)$/, 'Pulando busca de nomes: circuit breaker acionado$1'],
+            [/^Showing (\d+) saved history events?$/, 'Exibindo $1 eventos do histórico salvo'],
+            [/^No saved history events match your filters\.$/, 'Nenhum evento do histórico salvo corresponde aos filtros.'],
+            [/^\+(\d+) discovered$/, (_, n) => `+${n} ${Number(n) === 1 ? 'descoberto' : 'descobertos'}`],
+            [/^\+(\d+) added$/, (_, n) => `+${n} ${Number(n) === 1 ? 'adicionado' : 'adicionados'}`],
+            [/^-(\d+) removed$/, (_, n) => `-${n} ${Number(n) === 1 ? 'removido' : 'removidos'}`],
+        ];
+
+        const I18N_ORIG_TEXT = new WeakMap();
+        const I18N_ORIG_ATTRS = new WeakMap();
+        let i18nObserver = null;
+        let i18nApplying = false;
+
+        function resolveInitialLanguage() {
+            try {
+                const saved = localStorage.getItem('ig_monitor_lang');
+                if (saved === 'pt-BR' || saved === 'en') return saved;
+            } catch (_) {
+                // Ignore storage errors
+            }
+            const fromAttr = document.documentElement.getAttribute('data-default-lang');
+            if (fromAttr === 'en' || fromAttr === 'pt-BR') return fromAttr;
+            return 'pt-BR';
+        }
+
+        window.currentLanguage = resolveInitialLanguage();
+
+        function translateCoreStringToPt(core) {
+            if (Object.prototype.hasOwnProperty.call(I18N_PT_EXACT, core)) {
+                return I18N_PT_EXACT[core];
+            }
+            for (const [re, repl] of I18N_PT_PATTERNS) {
+                if (re.test(core)) {
+                    return core.replace(re, repl);
+                }
+            }
+            return null;
+        }
+
+        function translateStringToPt(raw) {
+            if (!raw || typeof raw !== 'string') return raw;
+            const matchWs = raw.match(/^(\s*)([\s\S]*?)(\s*)$/);
+            if (!matchWs) return raw;
+            const lead = matchWs[1];
+            const core = matchWs[2];
+            const tail = matchWs[3];
+            if (!core) return raw;
+            const direct = translateCoreStringToPt(core);
+            if (direct !== null) {
+                return lead + direct + tail;
+            }
+            // Handle '[target] message' and '[target] [WATCHLIST] message' prefixes used by Live Activity Log and Recent Activity
+            const prefMatch = core.match(/^((?:\[[A-Za-z0-9._-]+\]\s+)+)([\s\S]+)$/);
+            if (prefMatch) {
+                const inner = translateCoreStringToPt(prefMatch[2]);
+                if (inner !== null) {
+                    return lead + prefMatch[1] + inner + tail;
+                }
+            }
+            // Handle multi-line tooltips (e.g. Watchlist relationship hover tips)
+            if (core.includes('\n')) {
+                const lines = core.split('\n');
+                let anyChanged = false;
+                const translatedLines = lines.map(line => {
+                    const mLine = line.match(/^(\s*)([\s\S]*?)(\s*)$/);
+                    if (!mLine || !mLine[2]) return line;
+                    const t = translateCoreStringToPt(mLine[2]);
+                    if (t !== null) {
+                        anyChanged = true;
+                        return mLine[1] + t + mLine[3];
+                    }
+                    return line;
+                });
+                if (anyChanged) {
+                    return lead + translatedLines.join('\n') + tail;
+                }
+            }
+            return raw;
+        }
+
+        function translateNode(node, lang) {
+            if (!node) return;
+            if (node.nodeType === Node.TEXT_NODE) {
+                const parentTag = node.parentElement ? node.parentElement.tagName : '';
+                if (parentTag === 'SCRIPT' || parentTag === 'STYLE' || parentTag === 'NOSCRIPT') return;
+                if (node.parentElement && node.parentElement.closest('#lang-toggle-btn, #web-dashboard-language')) return;
+                const current = node.nodeValue || '';
+                if (!I18N_ORIG_TEXT.has(node)) {
+                    I18N_ORIG_TEXT.set(node, current);
+                } else if (lang === 'pt-BR') {
+                    // If app JS replaced text with a new English string, capture it as the new original
+                    const prevOrig = I18N_ORIG_TEXT.get(node);
+                    const prevPt = translateStringToPt(prevOrig);
+                    if (current !== prevPt && current !== prevOrig) {
+                        I18N_ORIG_TEXT.set(node, current);
+                    }
+                }
+                const orig = I18N_ORIG_TEXT.get(node);
+                const targetVal = lang === 'pt-BR' ? translateStringToPt(orig) : orig;
+                if (node.nodeValue !== targetVal) {
+                    node.nodeValue = targetVal;
+                }
+                return;
+            }
+            if (node.nodeType === Node.ELEMENT_NODE) {
+                const tag = node.tagName;
+                if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
+                if (node.id === 'lang-toggle-btn' || node.id === 'web-dashboard-language') return;
+
+                // Translate key UI attributes (placeholder, title)
+                let origAttrs = I18N_ORIG_ATTRS.get(node);
+                if (!origAttrs) {
+                    origAttrs = {};
+                    I18N_ORIG_ATTRS.set(node, origAttrs);
+                }
+                for (const attr of ['placeholder', 'title']) {
+                    if (!node.hasAttribute(attr)) continue;
+                    const curAttr = node.getAttribute(attr) || '';
+                    if (!(attr in origAttrs)) {
+                        origAttrs[attr] = curAttr;
+                    } else if (lang === 'pt-BR') {
+                        const prevPt = translateStringToPt(origAttrs[attr]);
+                        if (curAttr !== prevPt && curAttr !== origAttrs[attr]) {
+                            origAttrs[attr] = curAttr;
+                        }
+                    }
+                    const nextAttr = lang === 'pt-BR' ? translateStringToPt(origAttrs[attr]) : origAttrs[attr];
+                    if (curAttr !== nextAttr) {
+                        node.setAttribute(attr, nextAttr);
+                    }
+                }
+                for (let child = node.firstChild; child; child = child.nextSibling) {
+                    translateNode(child, lang);
+                }
+            }
+        }
+
+        function syncLanguageControls(lang) {
+            document.documentElement.lang = lang;
+            const icon = document.getElementById('lang-toggle-icon');
+            const label = document.getElementById('lang-toggle-label');
+            if (icon) icon.textContent = lang === 'pt-BR' ? '🇧🇷' : '🇺🇸';
+            if (label) label.textContent = lang === 'pt-BR' ? 'Português (BR)' : 'English';
+            const sel = document.getElementById('web-dashboard-language');
+            if (sel && sel.value !== lang) sel.value = lang;
+            // Refresh theme toggle label in the new language
+            const curTheme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+            applyTheme(curTheme);
+        }
+
+        function setLanguage(lang, persistStorage = true) {
+            const normalized = lang === 'en' ? 'en' : 'pt-BR';
+            window.currentLanguage = normalized;
+            if (persistStorage) {
+                try {
+                    localStorage.setItem('ig_monitor_lang', normalized);
+                } catch (_) {
+                    // Ignore storage errors
+                }
+            }
+            syncLanguageControls(normalized);
+            i18nApplying = true;
+            try {
+                if (document.body) translateNode(document.body, normalized);
+            } finally {
+                i18nApplying = false;
+            }
+        }
+
+        function toggleLanguage() {
+            const next = window.currentLanguage === 'pt-BR' ? 'en' : 'pt-BR';
+            setLanguage(next, true);
+        }
+
+        function initLanguageObserver() {
+            setLanguage(window.currentLanguage, false);
+            if (i18nObserver || !document.body) return;
+            i18nObserver = new MutationObserver((mutations) => {
+                if (i18nApplying || window.currentLanguage !== 'pt-BR') return;
+                i18nApplying = true;
+                try {
+                    for (const m of mutations) {
+                        if (m.type === 'childList') {
+                            m.addedNodes.forEach(n => translateNode(n, 'pt-BR'));
+                        } else if (m.type === 'characterData' && m.target) {
+                            translateNode(m.target, 'pt-BR');
+                        }
+                    }
+                } finally {
+                    i18nApplying = false;
+                }
+            });
+            i18nObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', initLanguageObserver);
+        } else {
+            initLanguageObserver();
+        }
 
         // State
         let targets = {};
@@ -3243,16 +4006,56 @@
             updateConnectionNote();
         }
 
-        function updateConnectionNote() {
+        let browserStatusReqSeq = 0;
+
+        async function updateConnectionNote() {
             const backend = document.getElementById('http-backend').value;
+            const impersonate = (document.getElementById('impersonate') && document.getElementById('impersonate').value) || 'auto';
             const source = document.getElementById('follow-list-source').value;
             document.getElementById('impersonate-group').style.display = backend === 'curl_cffi' ? '' : 'none';
-            const notes = [];
-            if (source === 'browser') {
-                notes.push('The browser source drives a real browser and needs Playwright. It is experimental and risks the logged-in account.');
+            const noteEl = document.getElementById('connection-note');
+            if (!noteEl) return;
+
+            if (source !== 'browser') {
+                noteEl.innerHTML = '<br><span>Backend changes take effect on the next Instagram request.</span>';
+                return;
             }
-            notes.push('Backend changes take effect on the next Instagram request.');
-            document.getElementById('connection-note').innerHTML = '<BR>' + notes.map(escapeHtml).join('<BR>');
+
+            const reqId = ++browserStatusReqSeq;
+            noteEl.innerHTML = `
+                <div style="margin-top: 8px; padding: 10px 12px; border-radius: 8px; background: var(--bg-card-elevated); border: 1px solid var(--border-subtle); font-size: 12px;">
+                    <div style="color: var(--text-muted);">Checking browser mode compatibility...</div>
+                </div>`;
+
+            try {
+                const qs = new URLSearchParams({ http_backend: backend, impersonate });
+                const resp = await fetch(`/api/browser-source/status?${qs.toString()}`);
+                if (reqId !== browserStatusReqSeq) return;
+                const payload = await resp.json().catch(() => ({}));
+                const bs = (payload && payload.browser_source) || null;
+                if (!resp.ok || !bs) {
+                    noteEl.innerHTML = '<br><span>The browser source drives a real browser and needs Playwright. It is experimental and risks the logged-in account.</span><br><span>Backend changes take effect on the next Instagram request.</span>';
+                    return;
+                }
+                const headerBadge = bs.ready
+                    ? '<span class="badge badge-success">✅ Browser mode ready</span>'
+                    : '<span class="badge badge-warning">⚠️ Browser mode needs adjustment</span>';
+                const details = [];
+                details.push(`<div><strong>Playwright:</strong> ${escapeHtml(bs.playwright_message || '')}${bs.playwright_fix ? ` — <span style="color: var(--text-muted);">${escapeHtml(bs.playwright_fix)}</span>` : ''}</div>`);
+                if (bs.identity_mismatch) {
+                    details.push(`<div style="color: var(--warning); margin-top: 4px;"><strong>TLS / Fingerprint:</strong> ${escapeHtml(bs.identity_message)} — ${escapeHtml(bs.identity_fix)}</div>`);
+                }
+                noteEl.innerHTML = `
+                    <div style="margin-top: 8px; padding: 10px 12px; border-radius: 8px; background: var(--bg-card-elevated); border: 1px solid var(--border-subtle); font-size: 12px; line-height: 1.5;">
+                        <div style="margin-bottom: 6px;">${headerBadge}</div>
+                        ${details.join('')}
+                        <div style="color: var(--text-muted); margin-top: 6px;">Tip: Auto (REST) + Consolidated Active Base is faster, safer and collects user IDs and avatars. Use Browser mode only occasionally for a full manual snapshot.</div>
+                        <div style="color: var(--text-muted); margin-top: 4px;">Backend changes take effect on the next Instagram request.</div>
+                    </div>`;
+            } catch (err) {
+                if (reqId !== browserStatusReqSeq) return;
+                noteEl.innerHTML = '<br><span>The browser source drives a real browser and needs Playwright. It is experimental and risks the logged-in account.</span><br><span>Backend changes take effect on the next Instagram request.</span>';
+            }
         }
 
         function renderFullConfig(config) {
@@ -3909,11 +4712,19 @@
                 summarySub = 'First-time handles seen after the baseline cutoff (includes newly added accounts plus any previously uncached accounts returned by Instagram REST).';
             }
 
+            const covPct = Number(relData.coverage_pct || 0);
+            const consActive = Number(relData.consolidated_active_count || 0);
+            const obsCount = Number(relData.observing_count || 0);
+            const covLine = (covPct > 0 || consActive > 0)
+                ? `Coverage ~${covPct}% · Consolidated active: ${consActive}${obsCount > 0 ? ` · Under observation (3–4x): ${obsCount}` : ''}`
+                : '';
+
             const summaryHtml = `
                 <div style="display: flex; flex-direction: column; gap: 3px; margin-bottom: 10px; padding: 8px 12px; border-radius: 8px; background: var(--bg-card-elevated); border: 1px solid var(--border-subtle);">
                     <div style="font-size: 12px; font-weight: 700; color: var(--text-primary);">
                         Showing ${filtered.length} of ${allItems.length} ${escapeHtml(relLabel)} (${signSym}${allItems.length})
                     </div>
+                    ${covLine ? `<div style="font-size: 11px; color: var(--accent-blue, #38bdf8);">${escapeHtml(covLine)}</div>` : ''}
                     ${summarySub ? `<div style="font-size: 11px; color: var(--text-muted);">${escapeHtml(summarySub)}</div>` : ''}
                 </div>`;
 
@@ -3937,12 +4748,15 @@
                     seq += 1;
                     const handle = item.handle || '';
                     const rawHandle = item.raw_handle || handle;
+                    const confPctVal = item.confidence_pct !== undefined && item.confidence_pct !== null ? Number(item.confidence_pct) : null;
                     const evBadge = item.type === 'removed'
                         ? (item.partial
                             ? (Number(item.absent_scans || item.missed_streak || 0) >= 5
-                                ? `<span class="badge badge-error">Likely unfollowed (absent ${Number(item.absent_scans || item.missed_streak)}x)</span>`
-                                : `<span class="badge badge-warning">Unconfirmed REST omission (${Number(item.missed_streak || 1)}x)</span>`)
-                            : '<span class="badge badge-error">Unfollowed</span>')
+                                ? `<span class="badge badge-error">Likely unfollowed (absent ${Number(item.absent_scans || item.missed_streak)}x${confPctVal !== null ? ` · ${confPctVal}%` : ''})</span>`
+                                : (Number(item.absent_scans || item.missed_streak || 0) >= 3
+                                    ? `<span class="badge badge-warning">🟡 Observing (${Number(item.absent_scans || item.missed_streak)}/5)</span>`
+                                    : `<span class="badge badge-warning">Unconfirmed REST omission (${Number(item.missed_streak || 1)}x)</span>`))
+                            : '<span class="badge badge-error">Confirmed unfollowed (100%)</span>')
                         : (item.type === 're_added'
                             ? '<span class="badge badge-info">Re-followed</span>'
                             : (dispInfo.isLatestBatchFallback
@@ -4090,6 +4904,8 @@
             document.getElementById('hours-verbose').checked = s.hours_verbose || false;
             document.getElementById('debug-mode').checked = s.debug_mode || false;
             document.getElementById('dashboard-show-check-seconds').checked = (s.dashboard_show_check_seconds !== undefined) ? s.dashboard_show_check_seconds : true;
+            const langSel = document.getElementById('web-dashboard-language');
+            if (langSel) langSel.value = window.currentLanguage || s.web_dashboard_language || 'pt-BR';
             document.getElementById('time-format-12h').checked = (s.time_format_12h !== undefined) ? s.time_format_12h : false;
 
             document.getElementById('check-posts-in-hours-range').checked = s.check_posts_in_hours_range || false;
@@ -4305,7 +5121,7 @@
             const body = document.getElementById('follow-analysis-body');
             followAnalysisState.username = username;
             followAnalysisState.category = 'not_following_back';
-            followAnalysisState.scope = 'accumulated';
+            followAnalysisState.scope = 'consolidated';
             followAnalysisState.query = '';
             followAnalysisState.offset = 0;
             followAnalysisState.items = [];
@@ -4432,12 +5248,15 @@
                 ? `<div class="analysis-grid">${followAnalysisState.items.map(handle => {
                     const info = followAnalysisState.dates[handle];
                     const seenLabel = info && info.first_seen ? `Since ${shortDate(info.first_seen)}` : '';
+                    const obsBadge = (followAnalysisState.scope === 'consolidated' && info && info.confidence_tier === 'observing')
+                        ? `<span class="badge badge-warning" style="font-size: 9px; padding: 1px 5px; margin-left: 4px;">🟡 Observing (${Number(info.absent_scans || 3)}/5)</span>`
+                        : '';
                     return `
                     <div class="analysis-handle-item">
                         <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
                             ${renderHandleAvatar(handle, followAnalysisState.avatars[handle], 28)}
                             <div style="min-width: 0;">
-                                <a href="https://www.instagram.com/${encodeURIComponent(handle)}/" target="_blank" rel="noopener noreferrer" style="display: block;">@${escapeHtml(handle)}</a>
+                                <a href="https://www.instagram.com/${encodeURIComponent(handle)}/" target="_blank" rel="noopener noreferrer" style="display: block;">@${escapeHtml(handle)}${obsBadge}</a>
                                 ${seenLabel ? `<div style="font-size: 10px; color: var(--text-muted);">${escapeHtml(seenLabel)}</div>` : ''}
                             </div>
                         </div>
@@ -4447,6 +5266,44 @@
                     </div>`;
                 }).join('')}</div>`
                 : '<div class="empty-state" style="padding: 28px 12px;"><p>No matching handles found.</p></div>';
+
+            const relInfo = a.reliability && typeof a.reliability === 'object' ? a.reliability : null;
+            const renderRelCard = (title, r) => {
+                if (!r) return '';
+                const headLine = r.official_count > 0
+                    ? `Consolidated: ${safeCount(r.consolidated_count)} / ${safeCount(r.official_count)} official (${Number(r.consolidated_vs_official_pct || 0)}%)`
+                    : `Consolidated: ${safeCount(r.consolidated_count)} active`;
+                const chips = [
+                    `<span class="badge badge-success" style="font-size: 10px;">🟢 ${safeCount(r.confirmed_active_count)} active</span>`,
+                ];
+                if (safeCount(r.observing_count) > 0) {
+                    chips.push(`<span class="badge badge-warning" style="font-size: 10px;">🟡 ${safeCount(r.observing_count)} observing</span>`);
+                }
+                if (safeCount(r.likely_removed_count) > 0) {
+                    chips.push(`<span class="badge badge-error" style="font-size: 10px;">🔴 ${safeCount(r.likely_removed_count)} likely unfollowed</span>`);
+                }
+                if (safeCount(r.confirmed_removed_count) > 0) {
+                    chips.push(`<span class="badge badge-idle" style="font-size: 10px;">✅ ${safeCount(r.confirmed_removed_count)} confirmed removed</span>`);
+                }
+                return `
+                    <div style="flex: 1; min-width: 240px; padding: 10px 12px; border-radius: 8px; background: var(--bg-card-elevated); border: 1px solid var(--border-subtle);">
+                        <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px;">
+                            <strong style="font-size: 12px;">${escapeHtml(title)}</strong>
+                            <span style="font-size: 11px; color: var(--text-muted);">Avg coverage: ${Number(r.avg_coverage_pct || 0)}% (${safeCount(r.substantial_scans)} scans)</span>
+                        </div>
+                        <div style="font-size: 12px; color: var(--text-secondary); margin-bottom: 6px;">${escapeHtml(headLine)}</div>
+                        <div style="display: flex; flex-wrap: wrap; gap: 5px;">${chips.join('')}</div>
+                    </div>`;
+            };
+            const reliabilityHtml = relInfo && (relInfo.followers || relInfo.followings)
+                ? `<div style="margin: 10px 0 12px;">
+                        <div style="font-size: 11px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 6px;">Data Reliability &amp; Coverage</div>
+                        <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                            ${renderRelCard('Followers', relInfo.followers)}
+                            ${renderRelCard('Following', relInfo.followings)}
+                        </div>
+                    </div>`
+                : '';
 
             return `
                 <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; margin-bottom: 12px;">
@@ -4460,6 +5317,8 @@
                     </div>
                     <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                         <div class="segmented-tabs" role="tablist" aria-label="Snapshot Scope">
+                            <button type="button" id="analysis-scope-consolidated" class="segmented-tab ${followAnalysisState.scope === 'consolidated' ? 'active' : ''}"
+                                onclick="setFollowAnalysisScope('consolidated')">Consolidated Active</button>
                             <button type="button" id="analysis-scope-accumulated" class="segmented-tab ${followAnalysisState.scope === 'accumulated' ? 'active' : ''}"
                                 onclick="setFollowAnalysisScope('accumulated')">Accumulated</button>
                             <button type="button" id="analysis-scope-latest" class="segmented-tab ${followAnalysisState.scope === 'latest' ? 'active' : ''}"
@@ -4473,6 +5332,7 @@
                 <p style="color: var(--text-muted); font-size: 12px; margin: 0 0 10px;">
                     Follower snapshot: ${escapeHtml(savedAt(a.followers_saved_at))} &bull; Following snapshot: ${escapeHtml(savedAt(a.followings_saved_at))}
                 </p>
+                ${reliabilityHtml}
                 ${notes}
                 <div class="filter-toolbar" style="margin-top: 14px; margin-bottom: 10px;">
                     <div class="segmented-tabs" role="tablist">
@@ -5099,9 +5959,13 @@
                 showToast('New Watchlist alert detected!');
                 if ('Notification' in window && Notification.permission === 'granted') {
                     try {
-                        new Notification('Instagram Monitor — Watchlist Alert', {
-                            body: 'A watched profile interacted with or followed/unfollowed a monitored target.',
-                        });
+                        const titleText = window.currentLanguage === 'pt-BR'
+                            ? translateStringToPt('Instagram Monitor — Watchlist Alert')
+                            : 'Instagram Monitor — Watchlist Alert';
+                        const bodyText = window.currentLanguage === 'pt-BR'
+                            ? translateStringToPt('A watched profile interacted with or followed/unfollowed a monitored target.')
+                            : 'A watched profile interacted with or followed/unfollowed a monitored target.';
+                        new Notification(titleText, { body: bodyText });
                     } catch (_) {
                         // Ignore browser notification errors
                     }
@@ -5287,7 +6151,7 @@
                 if (followerActive) {
                     const shortDt = formatShortWatchDate(m.follower_first_seen);
                     const dateHtml = shortDt ? `<span class="watchlist-rel-date">since ${escapeHtml(shortDt)}</span>` : '';
-                    pills.push(`<span class="watchlist-rel-pill watchlist-rel-pill-follows">✓ Follows${dateHtml}</span>`);
+                    pills.push(`<span class="watchlist-rel-pill watchlist-rel-pill-follows">→ Follows${dateHtml}</span>`);
                     if (m.follower_first_seen) tipParts.push(`Follows target since: ${formatChangeTimestamp(m.follower_first_seen)}`);
                 } else if (followerRemoved) {
                     const dtVal = m.follower_removed_at || m.follower_last_seen;
@@ -5301,7 +6165,7 @@
                 if (followingActive) {
                     const shortDt = formatShortWatchDate(m.following_first_seen);
                     const dateHtml = shortDt ? `<span class="watchlist-rel-date">since ${escapeHtml(shortDt)}</span>` : '';
-                    pills.push(`<span class="watchlist-rel-pill watchlist-rel-pill-following">✓ Followed by${dateHtml}</span>`);
+                    pills.push(`<span class="watchlist-rel-pill watchlist-rel-pill-following">← Followed by${dateHtml}</span>`);
                     if (m.following_first_seen) tipParts.push(`Followed by target since: ${formatChangeTimestamp(m.following_first_seen)}`);
                 } else if (followingRemoved) {
                     const dtVal = m.following_removed_at || m.following_last_seen;
@@ -5464,6 +6328,7 @@
                 hours_verbose: document.getElementById('hours-verbose').checked,
                 debug_mode: document.getElementById('debug-mode').checked,
                 dashboard_show_check_seconds: document.getElementById('dashboard-show-check-seconds').checked,
+                web_dashboard_language: (document.getElementById('web-dashboard-language') && document.getElementById('web-dashboard-language').value) || window.currentLanguage || 'pt-BR',
                 time_format_12h: document.getElementById('time-format-12h').checked,
 
                 check_posts_in_hours_range: document.getElementById('check-posts-in-hours-range').checked,

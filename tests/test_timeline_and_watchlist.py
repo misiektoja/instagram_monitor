@@ -986,3 +986,85 @@ class TestDashboardHydrationAndFollowChanges:
         assert any("Followers comparison (incomplete scan: 1800 of 2539)" in m for m in msgs)
         old_partial_save = next(it for it in items if "from 2983 to 2984" in it["message"])
         assert old_partial_save["details"]["partial"] is True
+
+
+class TestConsolidatedActiveBaseAndBrowserStatus:
+    # Consolidated Active Base keeps active + observing (3-4x) handles, excludes 5x+ likely/confirmed removals and reports coverage metrics
+    def test_consolidated_scope_classifies_confidence_tiers_and_exports_csv(self, im_module, monkeypatch, tmp_path):
+        client = _client(im_module, monkeypatch, tmp_path, targets=["alice"])
+        f_path, g_path = im_module.get_follow_list_paths("alice")
+        Path(f_path).parent.mkdir(parents=True, exist_ok=True)
+        # Latest saved slices are partial (6 of 10)
+        steady = ["s1", "s2", "s3", "s4", "s5", "s6"]
+        Path(f_path).write_text(json.dumps([10, steady]), encoding="utf-8")
+        Path(g_path).write_text(json.dumps([10, steady]), encoding="utf-8")
+
+        tl_path = im_module._follow_timeline_path("alice")
+        # Initial scan includes everyone: steady + obs_user + gone5_user
+        im_module.record_follow_timeline_snapshot(tl_path, "followers", steady + ["obs_user", "gone5_user"], reported_count=10, timestamp_iso="2025-12-01T10:00:00+00:00")
+        im_module.record_follow_timeline_snapshot(tl_path, "followings", steady + ["obs_user", "gone5_user"], reported_count=10, timestamp_iso="2025-12-01T10:00:00+00:00")
+        # Scans 2..3: obs_user is still present, gone5_user is absent
+        for day in (2, 3):
+            im_module.record_follow_timeline_snapshot(tl_path, "followings", steady + ["obs_user"], reported_count=10, timestamp_iso=f"2025-12-0{day}T10:00:00+00:00", additive_only=True)
+        # Scans 4..6: both obs_user (3x absent) and gone5_user (5x absent) are absent
+        for day in (4, 5, 6):
+            im_module.record_follow_timeline_snapshot(tl_path, "followings", steady, reported_count=10, timestamp_iso=f"2025-12-0{day}T10:00:00+00:00", additive_only=True)
+
+        resp = client.get("/api/follow-analysis/alice?category=mutual&scope=consolidated")
+        assert resp.status_code == 200
+        analysis = resp.get_json()["analysis"]
+        items = set(analysis["items"])
+        # obs_user (3x absent) remains in Consolidated Active Base; gone5_user (5x absent) is excluded
+        assert "obs_user" in items
+        assert "gone5_user" not in items
+        assert analysis["item_dates"]["obs_user"]["confidence_tier"] == "observing"
+        assert analysis["item_dates"]["obs_user"]["absent_scans"] == 3
+
+        rel = analysis["reliability"]["followings"]
+        assert rel["official_count"] == 10
+        assert rel["consolidated_count"] == 7
+        assert rel["confirmed_active_count"] == 6
+        assert rel["observing_count"] == 1
+        assert rel["likely_removed_count"] == 1
+        assert rel["substantial_scans"] == 6
+        assert 55.0 <= rel["avg_coverage_pct"] <= 80.0
+
+        # Consolidated CSV export includes Confidence columns and excludes gone5_user
+        csv_resp = client.get("/api/follow-analysis/alice/export.csv?scope=consolidated")
+        assert csv_resp.status_code == 200
+        csv_text = csv_resp.get_data(as_text=True)
+        assert "Confidence,Confidence %,Absent Scans,First Seen,Last Seen" in csv_text
+        assert "Mutual,obs_user," in csv_text
+        # gone5_user left followings (5x absent) while still active in followers -> reclassified from Mutual to Fan
+        assert "Mutual,gone5_user," not in csv_text
+        assert "Fan,gone5_user," in csv_text
+
+        # Follow Changes endpoint also exposes observing_count, coverage_pct and confidence_pct
+        fc_resp = client.get("/api/follow-changes/alice?relation=followings")
+        assert fc_resp.status_code == 200
+        fc_rel = fc_resp.get_json()["changes"]["relations"]["followings"]
+        assert fc_rel["observing_count"] == 1
+        assert fc_rel["consolidated_active_count"] == 7
+        assert fc_rel["coverage_pct"] > 0
+        likely = fc_rel["likely_unfollowed_items"]
+        assert any(it["handle"] == "gone5_user" and it["confidence_tier"] == "likely_removed" and it["confidence_pct"] >= 95.0 for it in likely)
+
+    # Browser source status endpoint checks Playwright readiness and TLS fingerprint compatibility live
+    def test_browser_source_status_endpoint_reports_readiness_and_mismatch(self, im_module, monkeypatch, tmp_path):
+        client = _client(im_module, monkeypatch, tmp_path, targets=["alice"])
+        monkeypatch.setattr(im_module, "browser_follow_list_readiness", lambda: (True, "", ""))
+        monkeypatch.setattr(im_module, "FOLLOW_LIST_BROWSER_CHANNEL", "chrome")
+
+        bad = client.get("/api/browser-source/status?http_backend=curl_cffi&impersonate=firefox")
+        assert bad.status_code == 200
+        bs_bad = bad.get_json()["browser_source"]
+        assert bs_bad["playwright_ready"] is True
+        assert bs_bad["identity_mismatch"] is True
+        assert bs_bad["ready"] is False
+
+        ok = client.get("/api/browser-source/status?http_backend=curl_cffi&impersonate=chrome")
+        assert ok.status_code == 200
+        bs_ok = ok.get_json()["browser_source"]
+        assert bs_ok["playwright_ready"] is True
+        assert bs_ok["identity_mismatch"] is False
+        assert bs_ok["ready"] is True

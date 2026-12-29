@@ -927,6 +927,7 @@ DASHBOARD_ENABLED = False
 WEB_DASHBOARD_ENABLED = False
 WEB_DASHBOARD_OFFLINE_ONLY = False
 WEB_DASHBOARD_AUTO_START = False
+WEB_DASHBOARD_LANGUAGE = "pt-BR"
 WEB_DASHBOARD_PORT = 8000
 WEB_DASHBOARD_HOST = '127.0.0.1'
 WEB_DASHBOARD_ALLOWED_HOSTS = []
@@ -3477,6 +3478,7 @@ def create_web_dashboard_app():
 
     app = Flask(__name__, template_folder=template_dir)
     app.config['JSON_SORT_KEYS'] = False
+    app.config['TEMPLATES_AUTO_RELOAD'] = True
 
     # Update global variable so it shows in dashboard
     WEB_DASHBOARD_TEMPLATE_DIR = template_dir
@@ -3507,7 +3509,7 @@ def create_web_dashboard_app():
 
     @app.route('/')
     def index():  # type: ignore
-        return render_template('index.html', version=VERSION)  # type: ignore[misc]
+        return render_template('index.html', version=VERSION, default_language=WEB_DASHBOARD_LANGUAGE)  # type: ignore[misc]
 
     def get_web_dashboard_session_data():
         """Helper to get consistent, rich session data for the dashboard"""
@@ -3661,8 +3663,8 @@ def create_web_dashboard_app():
             if category not in ('mutual', 'not_following_back', 'fans'):
                 return jsonify({'success': False, 'error': "'category' must be 'mutual', 'not_following_back' or 'fans'"}), 400  # type: ignore
             scope = (raw_scope or 'latest').strip().casefold()
-            if scope not in ('latest', 'accumulated'):
-                return jsonify({'success': False, 'error': "'scope' must be 'latest' or 'accumulated'"}), 400  # type: ignore
+            if scope not in ('latest', 'accumulated', 'consolidated'):
+                return jsonify({'success': False, 'error': "'scope' must be 'latest', 'accumulated' or 'consolidated'"}), 400  # type: ignore
             try:
                 offset = int(raw_offset) if raw_offset is not None and raw_offset != '' else 0
                 limit = int(raw_limit) if raw_limit is not None and raw_limit != '' else 100
@@ -3711,8 +3713,8 @@ def create_web_dashboard_app():
         if user not in configured_targets:
             return jsonify({'success': False, 'error': 'Target is not configured'}), 404  # type: ignore
         raw_scope = (flask_request.args.get('scope') or 'latest').strip().casefold()  # type: ignore[union-attr]
-        if raw_scope not in ('latest', 'accumulated'):
-            return jsonify({'success': False, 'error': "'scope' must be 'latest' or 'accumulated'"}), 400  # type: ignore
+        if raw_scope not in ('latest', 'accumulated', 'consolidated'):
+            return jsonify({'success': False, 'error': "'scope' must be 'latest', 'accumulated' or 'consolidated'"}), 400  # type: ignore
         try:
             exported = build_follow_analysis_csv(user, is_multi=len(configured_targets) > 1, scope=raw_scope)
         except Exception as e:
@@ -3729,6 +3731,36 @@ def create_web_dashboard_app():
                 'Cache-Control': 'no-store',
             },
         )
+
+    # Reports whether the experimental Playwright browser follow-list source is ready and compatible with current HTTP settings
+    @app.route('/api/browser-source/status')
+    def api_browser_source_status():  # type: ignore
+        raw_backend = (flask_request.args.get('http_backend') or '').strip().casefold()  # type: ignore[union-attr]
+        raw_impersonate = (flask_request.args.get('impersonate') or '').strip()  # type: ignore[union-attr]
+        backend = raw_backend if raw_backend in ('curl_cffi', 'requests') else HTTP_BACKEND
+        impersonate = raw_impersonate if raw_impersonate else CURL_CFFI_IMPERSONATE
+        try:
+            pw_ready, pw_msg, pw_fix = browser_follow_list_readiness()
+        except Exception:
+            pw_ready, pw_msg, pw_fix = False, "Playwright readiness check failed", "Install Playwright and Chromium to use browser mode"
+        mismatch = browser_identity_mismatch(backend, impersonate)
+        return jsonify({
+            'success': True,
+            'browser_source': {
+                'ready': bool(pw_ready and not mismatch),
+                'playwright_ready': bool(pw_ready),
+                'playwright_message': pw_msg if not pw_ready else 'Playwright and browser binary are ready',
+                'playwright_fix': pw_fix if not pw_ready else '',
+                'identity_mismatch': bool(mismatch),
+                'identity_message': mismatch[0] if mismatch else '',
+                'identity_fix': mismatch[1] if mismatch else '',
+                'channel': str(FOLLOW_LIST_BROWSER_CHANNEL or 'chromium'),
+                'channel_family': browser_channel_family(),
+                'headless': bool(FOLLOW_LIST_BROWSER_HEADLESS),
+                'backend': backend,
+                'impersonate': impersonate,
+            },
+        })  # type: ignore
 
     # Lists downloaded local media for a configured target through opaque /media/<token> URLs
     @app.route('/api/media-gallery/<username>')
@@ -4324,7 +4356,7 @@ def create_web_dashboard_app():
         global BE_HUMAN, SKIP_FOLLOWERS, SKIP_FOLLOWINGS, LIVENESS_CHECK_INTERVAL, SKIP_FOLLOW_CHANGES
         global WEBHOOK_STATUS_NOTIFICATION, WEBHOOK_FOLLOWERS_NOTIFICATION, WEBHOOK_ERROR_NOTIFICATION
         global DISABLE_LOGGING, CHECK_POSTS_IN_HOURS_RANGE, HOURS_VERBOSE, MIN_H1, MAX_H1, MIN_H2, MAX_H2
-        global DASHBOARD_SHOW_CHECK_SECONDS, TIME_FORMAT_12H
+        global DASHBOARD_SHOW_CHECK_SECONDS, TIME_FORMAT_12H, WEB_DASHBOARD_LANGUAGE
         global HTTP_BACKEND, CURL_CFFI_IMPERSONATE, FOLLOW_LIST_SOURCE
 
         if data is None:
@@ -4579,6 +4611,15 @@ def create_web_dashboard_app():
             changes.append(f"'csv_filename' changed from {CSV_FILE} to {requested_csv_filename}")
             CSV_FILE = requested_csv_filename
 
+        # Dashboard language ('pt-BR' or 'en')
+        if 'web_dashboard_language' in data:
+            raw_lang = str(data.get('web_dashboard_language') or '').strip()
+            if raw_lang not in ('pt-BR', 'en'):
+                return False, [], "'web_dashboard_language' must be 'pt-BR' or 'en'", 400
+            if raw_lang != WEB_DASHBOARD_LANGUAGE:
+                changes.append(f"'web_dashboard_language' changed from {WEB_DASHBOARD_LANGUAGE} to {raw_lang}")
+                WEB_DASHBOARD_LANGUAGE = raw_lang
+
         if changes:
             msg = "Settings updated: " + "; ".join(changes)
             try:
@@ -4611,7 +4652,7 @@ def create_web_dashboard_app():
         global BE_HUMAN, SKIP_FOLLOWERS, SKIP_FOLLOWINGS, LIVENESS_CHECK_INTERVAL, SKIP_FOLLOW_CHANGES
         global WEBHOOK_STATUS_NOTIFICATION, WEBHOOK_FOLLOWERS_NOTIFICATION, WEBHOOK_ERROR_NOTIFICATION
         global DISABLE_LOGGING, CHECK_POSTS_IN_HOURS_RANGE, HOURS_VERBOSE, MIN_H1, MAX_H1, MIN_H2, MAX_H2
-        global DASHBOARD_SHOW_CHECK_SECONDS, TIME_FORMAT_12H
+        global DASHBOARD_SHOW_CHECK_SECONDS, TIME_FORMAT_12H, WEB_DASHBOARD_LANGUAGE
         global HTTP_BACKEND, CURL_CFFI_IMPERSONATE, FOLLOW_LIST_SOURCE
 
         if flask_request.method == 'GET':  # type: ignore
@@ -4682,6 +4723,7 @@ def create_web_dashboard_app():
                 'min_h2': MIN_H2,
                 'max_h2': MAX_H2,
                 'dashboard_show_check_seconds': DASHBOARD_SHOW_CHECK_SECONDS,
+                'web_dashboard_language': WEB_DASHBOARD_LANGUAGE,
             }
             data = apply_privacy_substitutions(data)
             jsonify_func = cast(Callable[..., Any], jsonify)
@@ -4733,6 +4775,7 @@ def create_web_dashboard_app():
                     'max_h2': 'MAX_H2',
                     'dashboard_show_check_seconds': 'DASHBOARD_SHOW_CHECK_SECONDS',
                     'time_format_12h': 'TIME_FORMAT_12H',
+                    'web_dashboard_language': 'WEB_DASHBOARD_LANGUAGE',
                     'http_backend': 'HTTP_BACKEND',
                     'impersonate': 'CURL_CFFI_IMPERSONATE',
                     'follow_list_source': 'FOLLOW_LIST_SOURCE',
@@ -20420,7 +20463,133 @@ def _accumulated_follow_sets(
     )
 
 
-# Returns one searchable, paginated follow-analysis category with optional accumulated timeline scope
+# Computes recent scan coverage statistics for one relation (followers or followings)
+def _compute_relation_coverage(
+    timeline: Dict[str, Any],
+    rel: str,
+    bucket: Dict[str, Any],
+    reported_count: int = 0,
+    latest_count: int = 0,
+) -> Dict[str, Any]:
+    scan_timestamps = _resolve_substantial_scan_timestamps(timeline, rel, bucket)
+    latest_pct = round(min(100.0, (latest_count / reported_count) * 100.0), 1) if reported_count > 0 and latest_count >= 0 else (100.0 if latest_count > 0 else 0.0)
+    samples: List[float] = []
+    scan_stats = timeline.get("scan_stats")
+    if isinstance(scan_stats, dict) and isinstance(scan_stats.get(rel), dict):
+        for ts in scan_timestamps[-10:]:
+            st = scan_stats[rel].get(ts)
+            if isinstance(st, dict):
+                f_n = int(st.get("fetched", 0) or 0)
+                r_n = int(st.get("reported", 0) or 0)
+                if r_n > 0 and f_n > 0:
+                    samples.append(min(100.0, (f_n / r_n) * 100.0))
+    avg_pct = round(sum(samples) / len(samples), 1) if samples else latest_pct
+    return {
+        "substantial_scans": len(scan_timestamps),
+        "latest_coverage_pct": latest_pct,
+        "avg_coverage_pct": avg_pct,
+        "scan_timestamps": scan_timestamps,
+    }
+
+
+# Classifies one timeline handle into confirmed_active, observing (3-4x absent), likely_removed (5x+ absent) or confirmed_removed
+def _classify_handle_confidence(
+    entry: Optional[Dict[str, Any]],
+    absent_scans: int,
+    substantial_scans: int,
+    avg_coverage_pct: float = 75.0,
+) -> Dict[str, Any]:
+    if not isinstance(entry, dict):
+        return {"tier": "confirmed_active", "confidence_pct": 100.0, "absent_scans": 0}
+    status = entry.get("status", "active")
+    events = entry.get("events") if isinstance(entry.get("events"), list) else []
+    last_ev = events[-1] if events and isinstance(events[-1], dict) else {}
+    ev_partial = bool(last_ev.get("partial", False))
+    cov_prob = max(0.50, min(0.99, float(avg_coverage_pct or 75.0) / 100.0))
+
+    if status == "removed" and not ev_partial:
+        return {"tier": "confirmed_removed", "confidence_pct": 100.0, "absent_scans": absent_scans}
+    if absent_scans >= 5 and substantial_scans >= 5:
+        conf = round(min(99.9, (1.0 - ((1.0 - cov_prob) ** absent_scans)) * 100.0), 1)
+        return {"tier": "likely_removed", "confidence_pct": conf, "absent_scans": absent_scans}
+    if absent_scans >= 3 and substantial_scans >= 3:
+        conf = round(max(10.0, min(95.0, (1.0 - ((1.0 - cov_prob) ** absent_scans)) * 100.0)), 1)
+        return {"tier": "observing", "confidence_pct": conf, "absent_scans": absent_scans}
+    active_conf = 100.0 if absent_scans <= 0 else round(max(80.0, 100.0 - absent_scans * 5.0), 1)
+    return {"tier": "confirmed_active", "confidence_pct": active_conf, "absent_scans": max(0, absent_scans)}
+
+
+# Builds the Consolidated Active Base (excluding confirmed and 5x-absent likely removals) plus per-relation reliability metrics
+def _consolidated_active_follow_sets(
+    user: str,
+    latest_followers: set[str],
+    latest_followings: set[str],
+    followers_reported: int = 0,
+    followings_reported: int = 0,
+    is_multi: bool = False,
+) -> Tuple[set[str], set[str], Dict[str, Any], Dict[str, Any], Dict[str, Dict[str, Dict[str, Any]]]]:
+    timeline = _load_or_seed_follow_timeline(user, is_multi=is_multi)
+    reliability: Dict[str, Any] = {}
+    handle_confidence: Dict[str, Dict[str, Dict[str, Any]]] = {"followers": {}, "followings": {}}
+
+    def _build_rel(rel: str, latest: set[str], reported: int) -> set[str]:
+        bucket = timeline.get(rel, {})
+        if not isinstance(bucket, dict):
+            bucket = {}
+        cov = _compute_relation_coverage(timeline, rel, bucket, reported_count=int(reported or 0), latest_count=len(latest))
+        scan_timestamps = cov["scan_timestamps"]
+        sub_scans = cov["substantial_scans"]
+        avg_cov = cov["avg_coverage_pct"]
+
+        consolidated: set[str] = set()
+        confirmed_active_n = 0
+        observing_n = 0
+        likely_removed_n = 0
+        confirmed_removed_n = 0
+
+        all_handles = set(latest) | {h for h, rec in bucket.items() if isinstance(rec, dict)}
+        for handle in all_handles:
+            entry = bucket.get(handle) if isinstance(bucket.get(handle), dict) else None
+            last_seen_ts = str(entry.get("last_seen") or "") if isinstance(entry, dict) else ""
+            absent_scans = sum(1 for st in scan_timestamps if last_seen_ts and st > last_seen_ts)
+            if handle in latest and absent_scans > 0 and not last_seen_ts:
+                absent_scans = 0
+            conf = _classify_handle_confidence(entry, absent_scans, sub_scans, avg_cov)
+            handle_confidence[rel][handle] = conf
+            tier = conf["tier"]
+            if tier == "confirmed_removed":
+                confirmed_removed_n += 1
+            elif tier == "likely_removed":
+                likely_removed_n += 1
+            elif tier == "observing":
+                observing_n += 1
+                consolidated.add(handle)
+            else:
+                confirmed_active_n += 1
+                consolidated.add(handle)
+
+        cons_vs_official = round(min(100.0, (len(consolidated) / reported) * 100.0), 1) if reported and reported > 0 else (100.0 if consolidated else 0.0)
+        reliability[rel] = {
+            "official_count": int(reported or 0),
+            "latest_count": len(latest),
+            "consolidated_count": len(consolidated),
+            "confirmed_active_count": confirmed_active_n,
+            "observing_count": observing_n,
+            "likely_removed_count": likely_removed_n,
+            "confirmed_removed_count": confirmed_removed_n,
+            "latest_coverage_pct": cov["latest_coverage_pct"],
+            "avg_coverage_pct": avg_cov,
+            "consolidated_vs_official_pct": cons_vs_official,
+            "substantial_scans": sub_scans,
+        }
+        return consolidated
+
+    cons_followers = _build_rel("followers", latest_followers, followers_reported)
+    cons_followings = _build_rel("followings", latest_followings, followings_reported)
+    return cons_followers, cons_followings, timeline, reliability, handle_confidence
+
+
+# Returns one searchable, paginated follow-analysis category with optional consolidated or accumulated timeline scope
 def query_follow_analysis_members(
     user: str,
     category: str = "not_following_back",
@@ -20439,14 +20608,32 @@ def query_follow_analysis_members(
     base["items"] = []
     base["item_avatars"] = {}
     base["item_dates"] = {}
+    base["reliability"] = {}
     base["total"] = 0
     base["category_total"] = 0
     base["has_more"] = False
     if not base["available"]:
         return base
 
-    timeline = _load_or_seed_follow_timeline(user, is_multi=is_multi)
-    if scope == "accumulated":
+    cons_followers, cons_followings, timeline, reliability, handle_confidence = _consolidated_active_follow_sets(
+        user,
+        followers,
+        followings,
+        followers_reported=int(base.get("followers_count") or 0),
+        followings_reported=int(base.get("followings_count") or 0),
+        is_multi=is_multi,
+    )
+    base["reliability"] = reliability
+
+    if scope == "consolidated":
+        followers, followings = cons_followers, cons_followings
+        base["followers_fetched"] = len(followers)
+        base["followings_fetched"] = len(followings)
+        base["mutual_count"] = len(followers & followings)
+        base["not_following_back_count"] = len(followings - followers)
+        base["fans_count"] = len(followers - followings)
+        base["notes"] = [n for n in base.get("notes", []) if not n.startswith(("Follower list is partial", "Following list is partial"))]
+    elif scope == "accumulated":
         followers, followings, timeline = _accumulated_follow_sets(user, followers, followings, is_multi=is_multi)
         base["followers_fetched"] = len(followers)
         base["followings_fetched"] = len(followings)
@@ -20484,16 +20671,29 @@ def query_follow_analysis_members(
         if (url := get_cached_avatar_url(u))
     }
     rel_bucket = timeline.get(rel_for_dates, {}) if isinstance(timeline, dict) else {}
-    alt_bucket = timeline.get("followers" if rel_for_dates == "followings" else "followings", {}) if isinstance(timeline, dict) else {}
+    alt_rel = "followers" if rel_for_dates == "followings" else "followings"
+    alt_bucket = timeline.get(alt_rel, {}) if isinstance(timeline, dict) else {}
+    rel_conf_map = handle_confidence.get(rel_for_dates, {})
+    alt_conf_map = handle_confidence.get(alt_rel, {})
     item_dates: Dict[str, Dict[str, Any]] = {}
     for u in page:
         rec = rel_bucket.get(u) or alt_bucket.get(u)
+        conf = rel_conf_map.get(u) or alt_conf_map.get(u) or {"tier": "confirmed_active", "confidence_pct": 100.0, "absent_scans": 0}
         if isinstance(rec, dict):
             item_dates[apply_privacy_substitutions(u)] = {
                 "first_seen": rec.get("first_seen"),
                 "last_seen": rec.get("last_seen"),
                 "status": rec.get("status"),
                 "refollow_count": int(rec.get("refollow_count", 0)),
+                "confidence_tier": conf["tier"],
+                "confidence_pct": conf["confidence_pct"],
+                "absent_scans": conf["absent_scans"],
+            }
+        else:
+            item_dates[apply_privacy_substitutions(u)] = {
+                "confidence_tier": conf["tier"],
+                "confidence_pct": conf["confidence_pct"],
+                "absent_scans": conf["absent_scans"],
             }
     base["item_dates"] = item_dates
     base["total"] = total
@@ -20508,14 +20708,26 @@ def build_follow_analysis_csv(user: str, is_multi: bool = False, scope: str = "l
     if not base["available"]:
         return None
 
+    handle_confidence: Dict[str, Dict[str, Dict[str, Any]]] = {"followers": {}, "followings": {}}
     timeline = _load_or_seed_follow_timeline(user, is_multi=is_multi)
-    if scope == "accumulated":
+    if scope == "consolidated":
+        followers, followings, timeline, _, handle_confidence = _consolidated_active_follow_sets(
+            user,
+            followers,
+            followings,
+            followers_reported=int(base.get("followers_count") or 0),
+            followings_reported=int(base.get("followings_count") or 0),
+            is_multi=is_multi,
+        )
+    elif scope == "accumulated":
         followers, followings, timeline = _accumulated_follow_sets(user, followers, followings, is_multi=is_multi)
 
     buf = _io.StringIO()
     buf.write("\ufeff")
     writer = csv.writer(buf, lineterminator="\n")
-    if scope == "accumulated":
+    if scope == "consolidated":
+        writer.writerow(["Category", "Username", "Profile URL", "Confidence", "Confidence %", "Absent Scans", "First Seen", "Last Seen"])
+    elif scope == "accumulated":
         writer.writerow(["Category", "Username", "Profile URL", "First Seen", "Last Seen"])
     else:
         writer.writerow(["Category", "Username", "Profile URL"])
@@ -20527,10 +20739,26 @@ def build_follow_analysis_csv(user: str, is_multi: bool = False, scope: str = "l
     )
     for label, handles, rel_key in groups:
         rel_bucket = timeline.get(rel_key, {}) if isinstance(timeline, dict) else {}
+        rel_conf = handle_confidence.get(rel_key, {})
         for handle in handles:
             masked_handle = apply_privacy_substitutions(handle)
             url = f"https://www.instagram.com/{masked_handle}/"
-            if scope == "accumulated":
+            if scope == "consolidated":
+                rec = rel_bucket.get(handle) if isinstance(rel_bucket, dict) else None
+                conf = rel_conf.get(handle, {"tier": "confirmed_active", "confidence_pct": 100.0, "absent_scans": 0})
+                first_seen = str(rec.get("first_seen") or "") if isinstance(rec, dict) else ""
+                last_seen = str(rec.get("last_seen") or "") if isinstance(rec, dict) else ""
+                writer.writerow([
+                    escape_csv_formula(label),
+                    escape_csv_formula(masked_handle),
+                    escape_csv_formula(url),
+                    escape_csv_formula(str(conf["tier"])),
+                    escape_csv_formula(str(conf["confidence_pct"])),
+                    escape_csv_formula(str(conf["absent_scans"])),
+                    escape_csv_formula(first_seen),
+                    escape_csv_formula(last_seen),
+                ])
+            elif scope == "accumulated":
                 rec = rel_bucket.get(handle) if isinstance(rel_bucket, dict) else None
                 first_seen = str(rec.get("first_seen") or "") if isinstance(rec, dict) else ""
                 last_seen = str(rec.get("last_seen") or "") if isinstance(rec, dict) else ""
@@ -21127,7 +21355,7 @@ def _follow_timeline_path_candidates(user: str, is_multi: bool = False) -> List[
 
 # Reads a follow-timeline JSON file or returns an empty structure when absent or invalid
 def _read_follow_timeline_file(path: str) -> Dict[str, Any]:
-    empty: Dict[str, Any] = {"version": 1, "followers": {}, "followings": {}, "cutoffs": {}, "scan_history": {}}
+    empty: Dict[str, Any] = {"version": 1, "followers": {}, "followings": {}, "cutoffs": {}, "scan_history": {}, "scan_stats": {}}
     if not os.path.isfile(path):
         return empty
     try:
@@ -21141,7 +21369,8 @@ def _read_follow_timeline_file(path: str) -> Dict[str, Any]:
     followings = data.get("followings") if isinstance(data.get("followings"), dict) else {}
     cutoffs = data.get("cutoffs") if isinstance(data.get("cutoffs"), dict) else {}
     scan_history = data.get("scan_history") if isinstance(data.get("scan_history"), dict) else {}
-    return {"version": 1, "followers": followers, "followings": followings, "cutoffs": cutoffs, "scan_history": scan_history}
+    scan_stats = data.get("scan_stats") if isinstance(data.get("scan_stats"), dict) else {}
+    return {"version": 1, "followers": followers, "followings": followings, "cutoffs": cutoffs, "scan_history": scan_history, "scan_stats": scan_stats}
 
 
 # Updates one relation (followers or followings) in a follow-timeline JSON file from a snapshot
@@ -21251,6 +21480,14 @@ def record_follow_timeline_snapshot(
                     rel_scans.append(ts)
                 rel_scans = sorted(set(str(x) for x in rel_scans if x))[-30:]
                 scan_hist[relation] = rel_scans
+            scan_stats = timeline.setdefault("scan_stats", {})
+            if isinstance(scan_stats, dict):
+                rel_stats = scan_stats.get(relation)
+                if not isinstance(rel_stats, dict):
+                    rel_stats = {}
+                rel_stats[ts] = {"fetched": len(clean_set), "reported": int(reported_count or 0)}
+                keep_keys = set(timeline.get("scan_history", {}).get(relation, []))
+                scan_stats[relation] = {k: v for k, v in rel_stats.items() if k in keep_keys}
 
         # Automatically lock the first complete snapshot as the clean baseline cutoff when none exists yet
         cutoffs = timeline.setdefault("cutoffs", {})
@@ -21966,8 +22203,25 @@ def query_target_follow_changes(
         removed_confirmed: List[Dict[str, Any]] = []
         removed_partial: List[Dict[str, Any]] = []
         likely_unfollowed: List[Dict[str, Any]] = []
+        observing_items: List[Dict[str, Any]] = []
         tracked_count = 0
-        scan_timestamps = _resolve_substantial_scan_timestamps(timeline, rel, bucket)
+        consolidated_active_count = 0
+        # Load saved baseline counts when available to report accurate REST scan coverage %
+        saved_reported = 0
+        saved_actual = 0
+        try:
+            f_path, g_path = get_follow_list_paths(user, is_multi=is_multi)
+            rel_path = f_path if rel == "followers" else g_path
+            if os.path.isfile(rel_path):
+                rec_rep, rec_set, rec_st = load_saved_follow_list(rel_path)
+                if rec_st == "ok":
+                    saved_reported = int(rec_rep or 0)
+                    saved_actual = len(rec_set)
+        except Exception:
+            pass
+        cov_info = _compute_relation_coverage(timeline, rel, bucket, reported_count=saved_reported, latest_count=saved_actual)
+        scan_timestamps = cov_info["scan_timestamps"]
+        avg_cov_pct = cov_info["avg_coverage_pct"]
         confirmed_removed_handles: set[str] = set()
 
         for handle, entry in bucket.items():
@@ -21985,7 +22239,29 @@ def query_target_follow_changes(
             missed_streak = int(entry.get("missed_streak", 0) or 0)
             last_seen_ts = str(entry.get("last_seen") or "")
             absent_scans = sum(1 for st in scan_timestamps if last_seen_ts and st > last_seen_ts)
+            conf = _classify_handle_confidence(entry, absent_scans, len(scan_timestamps), avg_cov_pct)
+            if conf["tier"] in ("confirmed_active", "observing"):
+                consolidated_active_count += 1
             masked_handle = apply_privacy_substitutions(handle)
+
+            if conf["tier"] == "observing":
+                observing_items.append({
+                    "handle": masked_handle,
+                    "raw_handle": handle if masked_handle == handle else masked_handle,
+                    "relation": rel,
+                    "type": "observing",
+                    "ts": last_seen_ts or ev_ts,
+                    "first_seen": entry.get("first_seen"),
+                    "last_seen": last_seen_ts or None,
+                    "partial": True,
+                    "missed_streak": absent_scans,
+                    "absent_scans": absent_scans,
+                    "likely_removed": False,
+                    "confidence_tier": conf["tier"],
+                    "confidence_pct": conf["confidence_pct"],
+                    "refollow_count": int(entry.get("refollow_count", 0)),
+                    "other_side": _describe_other_side(other_bucket, handle),
+                })
 
             # Respect baseline cutoff so pre-cutoff warm-up discoveries never clutter post-cutoff diffs
             if has_cutoff and ev_ts and ev_ts <= cutoff_ts:
@@ -22010,6 +22286,8 @@ def query_target_follow_changes(
                     "missed_streak": max(missed_streak, absent_scans),
                     "absent_scans": absent_scans,
                     "likely_removed": is_confirmed or absent_scans >= 5,
+                    "confidence_tier": "confirmed_removed" if is_confirmed else conf["tier"],
+                    "confidence_pct": 100.0 if is_confirmed else conf["confidence_pct"],
                     "refollow_count": int(entry.get("refollow_count", 0)),
                     "other_side": _describe_other_side(other_bucket, handle),
                 }
@@ -22033,6 +22311,8 @@ def query_target_follow_changes(
                     "missed_streak": absent_scans,
                     "absent_scans": absent_scans,
                     "likely_removed": False,
+                    "confidence_tier": "confirmed_active" if not ev_partial else conf["tier"],
+                    "confidence_pct": 100.0 if not ev_partial else conf["confidence_pct"],
                     "refollow_count": int(entry.get("refollow_count", 0)),
                     "other_side": _describe_other_side(other_bucket, handle),
                 }
@@ -22058,6 +22338,8 @@ def query_target_follow_changes(
                     "missed_streak": absent_scans,
                     "absent_scans": absent_scans,
                     "likely_removed": True,
+                    "confidence_tier": "likely_removed",
+                    "confidence_pct": conf["confidence_pct"],
                     "refollow_count": int(entry.get("refollow_count", 0)),
                     "other_side": _describe_other_side(other_bucket, handle),
                 })
@@ -22065,6 +22347,7 @@ def query_target_follow_changes(
         for lst in (added_confirmed, added_partial, re_added_partial, removed_confirmed, removed_partial):
             lst.sort(key=lambda r: (r["ts"], r["handle"]), reverse=True)
         likely_unfollowed.sort(key=lambda r: (r.get("last_seen") or r["ts"], r["handle"]), reverse=True)
+        observing_items.sort(key=lambda r: (r.get("last_seen") or r["ts"], r["handle"]), reverse=True)
 
         # Latest-scan brand-new discoveries (useful before a cutoff is locked so [+N] never opens an empty modal)
         latest_batch_added: List[Dict[str, Any]] = []
@@ -22098,16 +22381,21 @@ def query_target_follow_changes(
             "has_cutoff": has_cutoff,
             "cutoff": cutoff,
             "tracked_count": tracked_count,
+            "consolidated_active_count": consolidated_active_count,
+            "official_count": saved_reported,
+            "coverage_pct": avg_cov_pct,
             "last_list_update_ts": last_list_update_ts or None,
             "substantial_scans_count": len(scan_timestamps),
             "added": len(added_confirmed) if has_cutoff else 0,
             "removed": len(removed_confirmed) if has_cutoff else 0,
             "partial_added": len(added_partial),
             "partial_removed": len(removed_partial),
+            "observing_count": len(observing_items),
             "added_items": visible_added,
             "removed_items": visible_removed,
             "latest_batch_added": latest_batch_added,
             "likely_unfollowed_items": likely_unfollowed[:limit],
+            "observing_items": observing_items[:limit],
         }
 
     return {
@@ -22148,6 +22436,9 @@ def _get_cached_follow_changes_summary(user: str, is_multi: bool = False) -> Opt
             "has_cutoff": has_cutoff,
             "cutoff": rel_data.get("cutoff"),
             "tracked_count": int(rel_data.get("tracked_count", 0)),
+            "consolidated_active_count": int(rel_data.get("consolidated_active_count", 0)),
+            "coverage_pct": float(rel_data.get("coverage_pct", 0.0) or 0.0),
+            "observing_count": int(rel_data.get("observing_count", 0)),
             "last_list_update_ts": rel_data.get("last_list_update_ts"),
             "added": int(rel_data.get("added", 0)) if has_cutoff else 0,
             "removed": int(rel_data.get("removed", 0)) if has_cutoff else 0,

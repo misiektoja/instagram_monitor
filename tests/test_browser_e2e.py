@@ -109,6 +109,7 @@ def dashboard_server(im_module, monkeypatch) -> Iterator[str]:
     # Targets added through the running app sync into the module-global list, so isolate it from later tests
     monkeypatch.setattr(im_module, "TARGET_USERNAMES", [])
     monkeypatch.setattr(im_module, "WEB_DASHBOARD_TEMPLATE_DIR", str(PROJECT_ROOT / "templates"))
+    monkeypatch.setattr(im_module, "WEB_DASHBOARD_LANGUAGE", "en")
     monkeypatch.setattr(im_module, "SESSION_USERNAME", "")
     monkeypatch.setattr(im_module, "SKIP_SESSION", True)
     monkeypatch.setattr(im_module, "INSTA_CHECK_INTERVAL", 5400)
@@ -360,6 +361,7 @@ def hostile_media_server(im_module, monkeypatch) -> Iterator[str]:
     # Targets added through the running app sync into the module-global list, so isolate it from later tests
     monkeypatch.setattr(im_module, "TARGET_USERNAMES", [])
     monkeypatch.setattr(im_module, "WEB_DASHBOARD_TEMPLATE_DIR", str(PROJECT_ROOT / "templates"))
+    monkeypatch.setattr(im_module, "WEB_DASHBOARD_LANGUAGE", "en")
     monkeypatch.setattr(im_module, "SESSION_USERNAME", "")
     monkeypatch.setattr(im_module, "SKIP_SESSION", True)
     monkeypatch.setattr(im_module, "INSTA_CHECK_INTERVAL", 5400)
@@ -638,8 +640,88 @@ def test_upgraded_dashboard_features_in_chromium(dashboard_server, im_module, mo
         page.locator("#watchlist-add-note").fill("Close contact")
         page.locator("#watchlist-add-btn").click()
         playwright_sync.expect(page.locator("#watchlist-profiles-container")).to_contain_text("@mutual_friend")
-        playwright_sync.expect(page.locator("#watchlist-profiles-container")).to_contain_text("Follows @target.user")
-        playwright_sync.expect(page.locator("#watchlist-profiles-container")).to_contain_text("Followed by @target.user")
+        playwright_sync.expect(page.locator("#watchlist-profiles-container")).to_contain_text("Mutual")
 
         assert page_errors == []
         browser.close()
+
+
+# Verifies PT-BR default i18n, live EN/PT-BR language switching, and distinct Mutual vs Follows Watchlist colors
+@pytest.mark.e2e
+def test_default_pt_br_i18n_and_watchlist_badge_colors_in_chromium(im_module, monkeypatch, tmp_path):
+    monkeypatch.setattr(im_module, "TARGET_USERNAMES", [])
+    monkeypatch.setattr(im_module, "OUTPUT_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(im_module, "WEB_DASHBOARD_TEMPLATE_DIR", str(PROJECT_ROOT / "templates"))
+    monkeypatch.setattr(im_module, "WEB_DASHBOARD_LANGUAGE", "pt-BR")
+    monkeypatch.setattr(im_module, "SESSION_USERNAME", "")
+    monkeypatch.setattr(im_module, "SKIP_SESSION", True)
+    monkeypatch.setattr(im_module, "WEB_DASHBOARD_DATA", {
+        "session": {"username": None, "active": False},
+        "targets": {"target.user": {"status": "Waiting", "posts": 3, "followers": 2, "followings": 1}},
+        "activities": [],
+        "check_count": 1,
+        "last_check": "Never",
+        "next_check": "Pending",
+        "is_monitoring": False,
+    })
+    monkeypatch.setattr(im_module, "log_activity", lambda *args, **kwargs: None)
+    f_path, g_path = im_module.get_follow_list_paths("target.user", is_multi=False)
+    im_module.save_username_baseline(f_path, 2, ["mutual_user", "fan_only"])
+    im_module.save_username_baseline(g_path, 1, ["mutual_user"])
+
+    app = im_module.create_web_dashboard_app()
+    assert app is not None
+    server = make_server("127.0.0.1", 0, app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    server_url = f"http://127.0.0.1:{server.server_port}/"
+
+    try:
+        page_errors = []
+        with playwright_sync.sync_playwright() as playwright:
+            browser = launch_chromium(playwright)
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.set_default_timeout(5000)
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
+            page.goto(server_url, wait_until="networkidle")
+
+            # Defaults to PT-BR out of the box
+            assert page.evaluate("() => document.documentElement.lang") == "pt-BR"
+            playwright_sync.expect(page.locator("#page-dashboard .page-title")).to_contain_text("Painel")
+            playwright_sync.expect(page.locator("#start-all-btn")).to_contain_text("Iniciar Todos")
+
+            # Open Watchlist, add both a Mutual profile and a Follows-only profile
+            page.locator('[data-page="watchlist"]').click()
+            page.locator("#watchlist-add-username").fill("mutual_user")
+            page.locator("#watchlist-add-btn").click()
+            page.locator("#watchlist-add-username").fill("fan_only")
+            page.locator("#watchlist-add-btn").click()
+
+            mutual_pill = page.locator(".watchlist-rel-pill-mutual").first
+            follows_pill = page.locator(".watchlist-rel-pill-follows").first
+            playwright_sync.expect(mutual_pill).to_contain_text("Mútuo")
+            playwright_sync.expect(follows_pill).to_contain_text("Segue o alvo")
+
+            # Mutual (green) and Follows (amber/gold) must have distinct computed colors
+            mutual_color = mutual_pill.evaluate("el => getComputedStyle(el).color")
+            follows_color = follows_pill.evaluate("el => getComputedStyle(el).color")
+            assert mutual_color != follows_color, f"Expected distinct colors, got {mutual_color} vs {follows_color}"
+
+            # Switching to English via sidebar button updates labels cleanly and reversibly
+            page.locator("#lang-toggle-btn").click()
+            assert page.evaluate("() => document.documentElement.lang") == "en"
+            playwright_sync.expect(mutual_pill).to_contain_text("Mutual")
+            playwright_sync.expect(follows_pill).to_contain_text("Follows")
+            page.locator('[data-page="dashboard"]').click()
+            playwright_sync.expect(page.locator("#page-dashboard .page-title")).to_contain_text("Dashboard")
+
+            # Switching back to PT-BR restores Portuguese cleanly
+            page.locator("#lang-toggle-btn").click()
+            assert page.evaluate("() => document.documentElement.lang") == "pt-BR"
+            playwright_sync.expect(page.locator("#page-dashboard .page-title")).to_contain_text("Painel")
+
+            assert page_errors == []
+            browser.close()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
